@@ -169,3 +169,45 @@ the fix and a good future exercise.
 If retention deleted a group's committed position, the consumer restarts at
 the lowest stored offset (Kafka's `auto.offset.reset=earliest`) instead of
 failing forever.
+
+## Week 5
+
+### Raft written from scratch, as a standalone package
+`internal/raft` knows nothing about the broker: it talks through a `Transport`
+and a `Storage` interface. That makes it testable in isolation with a fake
+network, and week 7 plugs in gRPC without touching the algorithm.
+
+### Event loop instead of a big mutex
+One goroutine per node owns all Raft state; RPCs, timer ticks and RPC replies
+arrive over channels. No locks in the algorithm, no lock-ordering bugs, and
+the code reads in the same order as the paper's rules. Outgoing RPCs run in
+their own goroutines and report back over channels, so a slow peer can never
+block the node. Trade-off: every RPC pays a channel hand-off (~µs), negligible
+next to network latency.
+
+### Persist term and vote before replying
+If a node votes for A in term 5, crashes and forgets, it could vote for B in
+term 5 and two leaders could be elected in the same term. `FileStorage` writes
+atomically (temp file + fsync + rename + dir fsync). A vote that can't be
+persisted is not granted.
+
+### Randomized election timeouts (100–200 ms in tests, 150–300 ms default)
+Randomness makes split votes rare: usually one node times out first and wins
+before the others start. Heartbeats run at ~1/3 of the minimum timeout.
+
+### CheckQuorum (found by the partition test)
+Plain Raft lets a leader in a minority partition believe it leads forever. A
+leader now steps down if it hasn't heard from a majority within an election
+timeout. Same fix as etcd. See BUGS.md.
+
+### Not done yet: PreVote
+After a partition heals, nodes from the minority side come back with inflated
+terms and force an unnecessary election. Raft's PreVote extension (ask "would
+you vote for me?" without bumping the term) fixes that. Good future work.
+
+### Testing: a fake network and an always-on safety checker
+The fake network drops, delays and partitions messages, and loses replies
+AFTER the receiver processed the request (the realistic hard case). Every
+state change on every node is recorded, and at the end of each test we assert
+Election Safety: at most one leader in any term, ever, not just at the end.
+`make stress` runs the suite 160 times in parallel to shake out timing bugs.

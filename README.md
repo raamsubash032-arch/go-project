@@ -6,7 +6,7 @@ A Kafka-style distributed message queue built from scratch: segmented
 append-only storage, partitioned topics, consumer groups, Raft replication,
 and chaos-tested durability.
 
-> Status: **Week 4 — topics, partitions, keys and consumer groups** ✅
+> Status: **Week 5 — Raft leader election** ✅ (not yet wired into the broker: week 7)
 
 ## Quick start
 
@@ -39,6 +39,7 @@ make test     # all tests (1M-record, kill -9 crash, consumer-group and end-to-e
 make race     # tests under the race detector — run daily
 make bench    # storage and network benchmarks
 make proto    # regenerate gRPC code after editing api/v1/broker.proto
+make stress   # run the Raft suite 160 times in parallel (8 × 20)
 ```
 
 ## Architecture (so far)
@@ -68,6 +69,23 @@ API: [`api/v1/broker.proto`](api/v1/broker.proto).
   survive restarts; records processed after the last commit may be redelivered.
 - **Streaming:** consumers that catch up wait on `Log.WaitFor` (a channel
   broadcast on append; no polling).
+
+### Raft (leader election)
+
+```
+         timeout, no heartbeat                 majority of votes
+ Follower ─────────────────────▶ Candidate ─────────────────────▶ Leader
+    ▲  ▲                            │  │                            │
+    │  └─── sees higher term ───────┘  └─ timeout: new term, retry  │
+    └───────────── sees higher term / loses quorum (CheckQuorum) ───┘
+```
+
+One goroutine per node owns all Raft state (an event loop): RPCs, timers and
+replies arrive over channels, so the algorithm reads like the paper with no
+locks. Term and vote are fsynced before any reply. Tests run clusters of 1–7
+nodes on a fake network that drops (20%), delays and partitions messages, and
+check **Election Safety** (at most one leader per term) across every state
+change. The suite passed 160 consecutive runs under parallel CPU load.
 
 ### Storage engine
 
@@ -112,6 +130,9 @@ tail. Tested with a real `SIGKILL` mid-write (`crash_test.go`).
 | `client/client.go` | Go client: topics, `Produce`, `ProduceBatch`, `Consume`, `Subscribe` |
 | `client/group.go` | `GroupConsumer`: heartbeats, rebalances, periodic commits |
 | `cmd/mq/main.go` | `mq serve / topics / produce / consume`; health checks, graceful shutdown |
+| `internal/raft/node.go` | Raft node: event loop, elections, heartbeats, CheckQuorum |
+| `internal/raft/storage.go` | Durable term + vote (atomic file writes) |
+| `internal/raft/network_test.go` | Fake network (drop, delay, partition) + election-safety checker |
 | `internal/log/store.go` | Append-only file of checksummed (CRC32-C) records, buffered writes |
 | `internal/log/index.go` | Memory-mapped offset → position index |
 | `internal/log/segment.go` | Store + index; offsets; crash recovery |
@@ -145,22 +166,25 @@ a batch is ~26× faster than one RPC per message: the round trip dominates.
 - [x] **Week 2** — `Log` type (segment rolling, retention), CRC checksums, crash recovery, batched fsync, kill -9 test
 - [x] **Week 3** — gRPC API, client library, CLI, streaming consume, end-to-end tests
 - [x] **Week 4** — topics, partitions, keys, consumer groups, committed offsets, background retention
-- [ ] **Week 5** — Raft leader election
+- [x] **Week 5** — Raft leader election, persistence, CheckQuorum, fault-injection tests
 - [ ] **Week 6** — Raft log replication
 - [ ] **Week 7** — multi-node cluster, acks, idempotent producer
 - [ ] **Week 8** — chaos testing harness
 - [ ] **Week 9** — profiling, metrics, Kafka comparison
 - [ ] **Week 10** — Docker/Kubernetes, demo video, write-up
 
-## Week 5 starting points (Raft leader election)
+## Week 6 starting points (Raft log replication)
 
-1. New package `internal/raft`, independent of the broker, so it can be tested alone.
-2. State per node: `currentTerm`, `votedFor`, role (follower / candidate / leader).
-3. `RequestVote` RPC; randomized election timeouts (e.g. 150–300 ms); heartbeats
-   (empty `AppendEntries`) from the leader.
-4. A fake in-memory network for tests: drop, delay and partition messages.
-5. Test: 3 and 5 nodes always elect exactly one leader per term, even with random
-   disconnects. Run it 500+ times (`go test -count=500 -run Election`).
+1. Log entries `{Index, Term, Data}`; persist them with the hard state (reuse
+   `internal/log` or a simple append-only file).
+2. `AppendEntries` gains `PrevLogIndex`, `PrevLogTerm`, `Entries`, `LeaderCommit`;
+   followers reject on mismatch and truncate conflicting entries.
+3. Leader keeps `nextIndex[]` / `matchIndex[]` per follower; backs off on rejection.
+4. Commit rule: an entry from the CURRENT term stored on a majority (paper §5.4.2,
+   Figure 8). Fill in `lastLogIndex/lastLogTerm` so the election restriction works.
+5. `Propose(data)` on the leader; committed entries delivered in order on an
+   `Apply` channel. Test: every node applies the same entries in the same order,
+   through crashes, partitions and an unreliable network.
 
 ## Platform
 

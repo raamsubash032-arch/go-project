@@ -1,4 +1,4 @@
-.PHONY: build run proto test race bench cover fmt vet
+.PHONY: build run proto test race stress bench cover fmt vet
 
 build:           ## build the mq binary into bin/
 	go build -o bin/mq ./cmd/mq
@@ -16,6 +16,14 @@ test:            ## run unit tests
 
 race:            ## run tests with the race detector (do this daily)
 	go test -race -count=1 ./...
+
+stress:          ## run the Raft suite 160 times across 8 parallel processes
+	go test -c -o bin/raft.test ./internal/raft/
+	cd internal/raft && for i in 1 2 3 4 5 6 7 8; do \
+		../../bin/raft.test -test.count=20 > ../../bin/stress-$$i.log 2>&1 & \
+	done; wait
+	@if grep -l -E "FAIL|VIOLATED" bin/stress-*.log; then echo "stress: FAILURES (see logs above)"; exit 1; \
+	else echo "stress: 8 x 20 runs passed"; fi
 
 bench:           ## run benchmarks with memory stats
 	go test -run=^$$ -bench=. -benchmem ./...

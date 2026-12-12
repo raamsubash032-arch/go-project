@@ -4,4 +4,4 @@ Keep this honest — interviewers love a good bug story.
 
 | Week | Symptom | Root cause | Fix | How I found it |
 |---|---|---|---|---|
-| | | | | |
+| 5 | In a 2 \| 3 network partition, the old leader on the 2-node side still reported itself as leader forever | Plain Raft only steps a leader down when it sees a higher term; on the minority side it never does. It couldn't commit anything, but clients asking it would be misled | Added CheckQuorum (as in etcd): a leader that hasn't heard from a majority within one election timeout steps down. New test `TestLeaderStepsDownWithoutQuorum` | `TestPartition` failed on its first run: `n1 is leader in term 1, expected no leader among [n0 n1]` |
