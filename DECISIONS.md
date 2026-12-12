@@ -116,3 +116,56 @@ reflection lets `grpcurl` explore the API without the .proto file.
 Keys, topics and partitions arrive in week 4 as *new* proto fields. Protobuf
 lets us add fields without breaking old clients, as long as field numbers
 are never reused.
+
+## Week 4
+
+### Partition by FNV-1a hash of the key
+Same key → same partition → per-key ordering, which is what applications
+actually need (all events of one order, user, device). No key → round-robin
+for even load. Consequence: the partition count can't change without
+remapping keys, so (like Kafka) adding partitions isn't supported.
+
+### Record format with a version byte
+`[version][timestamp ms][uvarint key length][key][value]`. The version byte
+lets the format evolve (headers, compression) without breaking old data.
+The value needs no length: the log already frames each record.
+
+### Topic metadata written last, atomically
+Partition logs are created first, then `topic.json` is written via temp file
++ fsync + rename + directory fsync. A crash mid-creation leaves a directory
+without metadata, which startup ignores. Readers never see half a file.
+
+### Consumer groups: server-side range assignment
+Members sorted by ID, partitions split into contiguous ranges. Deterministic
+and simple to reason about. Kafka moved to client-side, "sticky" and
+cooperative assignment to reduce partition movement; that's a later upgrade.
+
+### Generations + fencing for safe rebalances
+Every membership change bumps the generation. A commit must carry the current
+generation and name a partition the member owns, checked under the same lock
+as the write. This stops a paused or partitioned "zombie" member from
+overwriting the new owner's progress, the classic split-brain bug in
+consumer groups.
+
+### Heartbeats and session timeout instead of connection tracking
+A member is alive if it heartbeats within the session timeout (default 10 s,
+heartbeat every timeout/3). This catches crashed, hung and network-partitioned
+members alike; a TCP connection can look alive while the process is stuck.
+
+### At-least-once delivery, documented and demonstrated
+Positions are committed every second (and on clean shutdown/rebalance for
+partitions the member keeps). Records processed after the last commit are
+redelivered to the next owner; the live demo shows exactly that. Exactly-once
+would need transactional commits tied to the output, out of scope for now.
+Handlers should be idempotent.
+
+### Committed offsets stored in our own commit log
+`__consumer_offsets` is a normal `log.Log` with `SyncEvery=1`, replayed on
+startup (latest commit per key wins). Dogfoods the storage engine, like Kafka.
+Limitation: it only grows; log compaction (keep the latest record per key) is
+the fix and a good future exercise.
+
+### Auto-reset to earliest when an offset was deleted
+If retention deleted a group's committed position, the consumer restarts at
+the lowest stored offset (Kafka's `auto.offset.reset=earliest`) instead of
+failing forever.

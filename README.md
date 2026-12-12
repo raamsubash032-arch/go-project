@@ -6,47 +6,68 @@ A Kafka-style distributed message queue built from scratch: segmented
 append-only storage, partitioned topics, consumer groups, Raft replication,
 and chaos-tested durability.
 
-> Status: **Week 3 — gRPC server, client library and CLI** ✅
+> Status: **Week 4 — topics, partitions, keys and consumer groups** ✅
 
 ## Quick start
 
 ```bash
-make build                                   # -> bin/mq
-./bin/mq serve --dir ./data                  # terminal 1: start the server on :9092
-./bin/mq consume --from 0 --follow           # terminal 2: stream records live
-./bin/mq produce hello world                 # terminal 3: send records
+make build                                              # -> bin/mq
+./bin/mq serve --dir ./data                             # terminal 1: broker on :9092
+
+./bin/mq topics create orders --partitions 4
+./bin/mq produce --topic orders --key user-1 o1 o2 o3   # same key -> same partition, in order
+
+./bin/mq consume --topic orders --group billing         # terminal 2 } run several: the
+./bin/mq consume --topic orders --group billing         # terminal 3 } partitions are split
 ```
 
 ```
-$ ./bin/mq produce hello world        $ ./bin/mq consume --from 0 --follow
-offset 0                              0	hello
-offset 1                              1	world
+$ ./bin/mq consume --topic orders --group billing
+mq: member-0b09… generation 1: partitions [0 1 2 3]
+mq: member-0b09… generation 2: partitions [0 1]        <- a second member joined
+mq: member-0b09… generation 3: partitions [0 1 2 3]    <- it crashed; session expired
+p1/0	user-1	o1
 ```
+
+Flags go before the messages (`produce --topic t --key k msg1 msg2`): Go's flag
+parser stops at the first non-flag argument.
 
 Development:
 
 ```bash
-make test     # all tests (includes 1M-record, kill -9 crash and end-to-end gRPC tests)
+make test     # all tests (1M-record, kill -9 crash, consumer-group and end-to-end gRPC tests)
 make race     # tests under the race detector — run daily
 make bench    # storage and network benchmarks
-make proto    # regenerate gRPC code after editing api/v1/log.proto
+make proto    # regenerate gRPC code after editing api/v1/broker.proto
 ```
 
 ## Architecture (so far)
 
 ```
- mq produce / client.Produce ─┐                       ┌─ mq consume --follow
-                              ▼        gRPC           │  client.Subscribe
-                     ┌─────────────────────────────────┴──┐
-                     │ server: Produce · Consume ·        │
-                     │ ProduceStream · ConsumeStream      │
-                     └─────────────────┬──────────────────┘
-                                       ▼
-                         log.Log (segments, recovery)
+ producers ──Produce(topic, key, value)──┐        ┌── consumer group "billing"
+                                         ▼        │   member A: p0 p1
+                         ┌───────────────────────┐│   member B: p2 p3
+                         │ gRPC server           │◀┘  (heartbeats, fenced commits)
+                         └──────────┬────────────┘
+                         ┌──────────▼────────────┐
+                         │ broker                │  topics · partitioner (FNV-1a)
+                         │                       │  group coordinator · offsets
+                         └──────────┬────────────┘
+             topic "orders": [p0 log] [p1 log] [p2 log] [p3 log]   + __consumer_offsets log
 ```
 
-API: [`api/v1/log.proto`](api/v1/log.proto). Streaming consumers that catch up
-wait on `Log.WaitFor` (a channel broadcast on append; no polling).
+API: [`api/v1/broker.proto`](api/v1/broker.proto).
+
+- **Partitioning:** `hash(key) % partitions`; no key = round-robin. Same key →
+  same partition → strict order for that key.
+- **Consumer groups:** the broker assigns each partition to exactly one member
+  (range strategy). Members heartbeat; a silent member is removed after the
+  session timeout and its partitions move. Every rebalance bumps a
+  *generation*, and commits from an old generation are rejected (fencing).
+- **Delivery:** at-least-once. Committed offsets live in an internal log and
+  survive restarts; records processed after the last commit may be redelivered.
+- **Streaming:** consumers that catch up wait on `Log.WaitFor` (a channel
+  broadcast on append; no polling).
 
 ### Storage engine
 
@@ -81,10 +102,16 @@ tail. Tested with a real `SIGKILL` mid-write (`crash_test.go`).
 
 | File | What it does |
 |---|---|
-| `api/v1/log.proto` | gRPC API definition (generated Go code alongside) |
-| `internal/server/server.go` | gRPC service over `log.Log`; storage errors → gRPC status codes |
-| `client/client.go` | Go client: `Produce`, `ProduceBatch`, `Consume`, `Subscribe` |
-| `cmd/mq/main.go` | `mq serve`, `mq produce`, `mq consume`; health checks, reflection, graceful shutdown |
+| `api/v1/broker.proto` | gRPC API definition (generated Go code alongside) |
+| `internal/broker/broker.go` | Topics on disk, produce/read, auto-create, background retention |
+| `internal/broker/topic.go` | Partitions and the key partitioner |
+| `internal/broker/group.go` | Consumer-group coordinator: join, heartbeat, expiry, range assignment, fencing |
+| `internal/broker/offsets.go` | Committed offsets, stored in an internal commit log |
+| `internal/broker/record.go` | Record encoding: version, timestamp, key, value |
+| `internal/server/server.go` | gRPC service over the broker; errors → gRPC status codes |
+| `client/client.go` | Go client: topics, `Produce`, `ProduceBatch`, `Consume`, `Subscribe` |
+| `client/group.go` | `GroupConsumer`: heartbeats, rebalances, periodic commits |
+| `cmd/mq/main.go` | `mq serve / topics / produce / consume`; health checks, graceful shutdown |
 | `internal/log/store.go` | Append-only file of checksummed (CRC32-C) records, buffered writes |
 | `internal/log/index.go` | Memory-mapped offset → position index |
 | `internal/log/segment.go` | Store + index; offsets; crash recovery |
@@ -104,6 +131,8 @@ Record real numbers from `make bench` here (machine, Go version, message size).
 
 | 2026-12-12 | Week 3, gRPC unary `Produce` over localhost | ~29k msgs/s | 34,582 |
 | 2026-12-12 | Week 3, gRPC `ProduceStream`, batches of 1000 | ~750k msgs/s (193 MB/s) | 1,327 |
+| 2026-12-12 | Week 4, unary via broker (topic + key encoding) | ~28k msgs/s | 35,508 |
+| 2026-12-12 | Week 4, batches of 1000 via broker | ~650k msgs/s (167 MB/s) | 1,532 |
 
 All: 256 B messages, Apple M5, Go 1.27.5, macOS (`fsync` = `F_FULLFSYNC`).
 Takeaway: durability costs ~14,000× per record when every write is synced.
@@ -115,7 +144,7 @@ a batch is ~26× faster than one RPC per message: the round trip dominates.
 - [x] **Week 1** — store, index, segment, tests, baseline benchmark
 - [x] **Week 2** — `Log` type (segment rolling, retention), CRC checksums, crash recovery, batched fsync, kill -9 test
 - [x] **Week 3** — gRPC API, client library, CLI, streaming consume, end-to-end tests
-- [ ] **Week 4** — topics, partitions, consumer groups
+- [x] **Week 4** — topics, partitions, keys, consumer groups, committed offsets, background retention
 - [ ] **Week 5** — Raft leader election
 - [ ] **Week 6** — Raft log replication
 - [ ] **Week 7** — multi-node cluster, acks, idempotent producer
@@ -123,15 +152,15 @@ a batch is ~26× faster than one RPC per message: the round trip dominates.
 - [ ] **Week 9** — profiling, metrics, Kafka comparison
 - [ ] **Week 10** — Docker/Kubernetes, demo video, write-up
 
-## Week 4 starting points
+## Week 5 starting points (Raft leader election)
 
-1. Topics: a `Topic` holds N partitions, each its own `log.Log` in `data/<topic>/<partition>/`.
-2. Partitioner: hash(key) % N (FNV-1a or murmur2), round-robin when there's no key.
-   Add `bytes key` and `string topic` / `uint32 partition` fields to the proto (new field numbers!).
-3. Consumer groups: members join a group, partitions are split among them,
-   and a member leaving triggers a rebalance.
-4. Committed offsets: store each group's position per partition (itself a small log).
-5. Background retention goroutine per partition.
+1. New package `internal/raft`, independent of the broker, so it can be tested alone.
+2. State per node: `currentTerm`, `votedFor`, role (follower / candidate / leader).
+3. `RequestVote` RPC; randomized election timeouts (e.g. 150–300 ms); heartbeats
+   (empty `AppendEntries`) from the leader.
+4. A fake in-memory network for tests: drop, delay and partition messages.
+5. Test: 3 and 5 nodes always elect exactly one leader per term, even with random
+   disconnects. Run it 500+ times (`go test -count=500 -run Election`).
 
 ## Platform
 

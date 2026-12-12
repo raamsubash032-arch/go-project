@@ -1,0 +1,128 @@
+syntax = "proto3";
+
+// Wire API for the mq broker. Evolving it: only ADD fields with new numbers;
+// never reuse or renumber a field, or old clients will misread messages.
+package mq.v1;
+
+option go_package = "github.com/raamsubash032-arch/go-project/api/v1;mqv1";
+
+service Broker {
+  // --- topics ---
+  rpc CreateTopic(CreateTopicRequest) returns (CreateTopicResponse);
+  rpc ListTopics(ListTopicsRequest) returns (ListTopicsResponse);
+
+  // --- produce ---
+  // Append one record. Records with the same key go to the same partition.
+  rpc Produce(ProduceRequest) returns (ProduceResponse);
+  // Many records over one stream, one response per record, in order.
+  rpc ProduceStream(stream ProduceRequest) returns (stream ProduceResponse);
+
+  // --- consume (one partition) ---
+  // Read one record. OUT_OF_RANGE if the offset doesn't exist (yet).
+  rpc Consume(ConsumeRequest) returns (ConsumeResponse);
+  // Stream records from an offset; waits for new records at the end.
+  rpc ConsumeStream(ConsumeRequest) returns (stream ConsumeResponse);
+
+  // --- consumer groups ---
+  rpc JoinGroup(JoinGroupRequest) returns (GroupAssignment);
+  // Call every heartbeat_interval_ms. A changed generation means a rebalance.
+  rpc Heartbeat(HeartbeatRequest) returns (GroupAssignment);
+  rpc LeaveGroup(LeaveGroupRequest) returns (LeaveGroupResponse);
+  // Rejected (FAILED_PRECONDITION) if the generation is stale or the
+  // partition isn't assigned to the member.
+  rpc CommitOffset(CommitOffsetRequest) returns (CommitOffsetResponse);
+  rpc FetchOffsets(FetchOffsetsRequest) returns (FetchOffsetsResponse);
+}
+
+message Record {
+  string topic = 1;
+  uint32 partition = 2;
+  uint64 offset = 3;
+  bytes key = 4;
+  bytes value = 5;
+  int64 timestamp_ms = 6; // set by the broker on append
+}
+
+message TopicInfo {
+  string name = 1;
+  repeated PartitionInfo partitions = 2;
+}
+
+// Offsets in [lowest_offset, next_offset) are readable.
+message PartitionInfo {
+  uint32 partition = 1;
+  uint64 lowest_offset = 2;
+  uint64 next_offset = 3;
+}
+
+message CreateTopicRequest {
+  string name = 1;
+  uint32 partitions = 2;
+}
+message CreateTopicResponse {
+  TopicInfo topic = 1;
+}
+
+message ListTopicsRequest {}
+message ListTopicsResponse {
+  repeated TopicInfo topics = 1;
+}
+
+message ProduceRequest {
+  string topic = 1;
+  bytes key = 2; // optional; empty = round-robin across partitions
+  bytes value = 3;
+}
+message ProduceResponse {
+  uint32 partition = 1;
+  uint64 offset = 2;
+}
+
+message ConsumeRequest {
+  string topic = 1;
+  uint32 partition = 2;
+  uint64 offset = 3;
+}
+message ConsumeResponse {
+  Record record = 1;
+}
+
+message JoinGroupRequest {
+  string group = 1;
+  string topic = 2;
+  string member_id = 3; // empty on first join; set to rejoin without a rebalance
+}
+message HeartbeatRequest {
+  string group = 1;
+  string member_id = 2;
+}
+message GroupAssignment {
+  string member_id = 1;
+  uint64 generation = 2;
+  string topic = 3;
+  repeated uint32 partitions = 4;
+  uint32 heartbeat_interval_ms = 5;
+}
+message LeaveGroupRequest {
+  string group = 1;
+  string member_id = 2;
+}
+message LeaveGroupResponse {}
+
+// offset = the NEXT offset to read ("everything before it is processed").
+message CommitOffsetRequest {
+  string group = 1;
+  string member_id = 2;
+  uint64 generation = 3;
+  uint32 partition = 4;
+  uint64 offset = 5;
+}
+message CommitOffsetResponse {}
+
+message FetchOffsetsRequest {
+  string group = 1;
+  string topic = 2;
+}
+message FetchOffsetsResponse {
+  map<uint32, uint64> offsets = 1; // partition -> committed offset
+}

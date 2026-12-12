@@ -6,10 +6,10 @@ build:           ## build the mq binary into bin/
 run: build       ## start a local server on :9092 (data in ./data)
 	./bin/mq serve --addr :9092 --dir ./data
 
-proto:           ## regenerate Go code from api/v1/log.proto (needs protoc + plugins)
+proto:           ## regenerate Go code from api/v1/broker.proto (needs protoc + plugins)
 	protoc --go_out=. --go_opt=paths=source_relative \
 	       --go-grpc_out=. --go-grpc_opt=paths=source_relative \
-	       api/v1/log.proto
+	       api/v1/broker.proto
 
 test:            ## run unit tests
 	go test ./...

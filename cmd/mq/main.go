@@ -1,8 +1,9 @@
-// Command mq runs the server and provides a small CLI client.
+// Command mq runs the broker and provides a CLI client.
 //
-//	mq serve   --addr :9092 --dir ./data
-//	mq produce --addr localhost:9092 hello world     (or pipe lines on stdin)
-//	mq consume --addr localhost:9092 --from 0 --follow
+//	mq serve   --dir ./data
+//	mq topics  create orders --partitions 3
+//	mq produce --topic orders --key user-1 hello world
+//	mq consume --topic orders --group billing
 package main
 
 import (
@@ -14,7 +15,9 @@ import (
 	"net"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
+	"text/tabwriter"
 	"time"
 
 	"google.golang.org/grpc/health"
@@ -22,6 +25,7 @@ import (
 	"google.golang.org/grpc/reflection"
 
 	"github.com/raamsubash032-arch/go-project/client"
+	"github.com/raamsubash032-arch/go-project/internal/broker"
 	mqlog "github.com/raamsubash032-arch/go-project/internal/log"
 	"github.com/raamsubash032-arch/go-project/internal/server"
 )
@@ -29,11 +33,15 @@ import (
 const usage = `mq: a distributed commit log
 
 Usage:
-  mq serve   [--addr :9092] [--dir ./data] [--sync-every 0] [--segment-bytes N]
-  mq produce [--addr localhost:9092] [message ...]   (no messages: read lines from stdin)
-  mq consume [--addr localhost:9092] [--from 0] [--follow]
+  mq serve   [--addr :9092] [--dir ./data] [--partitions 3] [--sync-every 0] ...
+  mq topics  list
+  mq topics  create NAME [--partitions 3]
+  mq produce --topic T [--key K] [message ...]   (no messages: read lines from stdin)
+  mq consume --topic T --group G                 (share partitions with other members)
+  mq consume --topic T [--partition 0] [--from 0] [--follow]
 
-Run "mq <command> -h" for details.
+Every client command takes --addr (default localhost:9092).
+Run "mq <command> -h" for all flags.
 `
 
 func main() {
@@ -49,6 +57,8 @@ func main() {
 	switch cmd, args := os.Args[1], os.Args[2:]; cmd {
 	case "serve":
 		err = serve(ctx, args)
+	case "topics":
+		err = topics(ctx, args)
 	case "produce":
 		err = produce(ctx, args)
 	case "consume":
@@ -69,24 +79,39 @@ func serve(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("serve", flag.ExitOnError)
 	addr := fs.String("addr", ":9092", "listen address")
 	dir := fs.String("dir", "./data", "data directory")
+	autoCreate := fs.Bool("auto-create", true, "create unknown topics on first produce")
+	partitions := fs.Uint("partitions", 3, "partitions for auto-created topics")
 	syncEvery := fs.Int("sync-every", 0, "fsync after every N appends (0 = never, 1 = every write)")
 	segBytes := fs.Uint64("segment-bytes", mqlog.DefaultMaxStoreBytes, "max bytes per segment")
+	retBytes := fs.Uint64("retention-bytes", 0, "max bytes per partition before old segments are deleted (0 = unlimited)")
+	retAge := fs.Duration("retention-age", 0, "delete segments older than this, e.g. 168h (0 = forever)")
+	retCheck := fs.Duration("retention-check", time.Minute, "how often to apply retention")
+	session := fs.Duration("session-timeout", 10*time.Second, "remove group members silent for this long")
 	fs.Parse(args)
 
-	var c mqlog.Config
-	c.Segment.MaxStoreBytes = *segBytes
-	c.SyncEvery = *syncEvery
-	l, err := mqlog.NewLog(*dir, c)
+	cfg := broker.Config{
+		Dir:               *dir,
+		AutoCreateTopics:  *autoCreate,
+		DefaultPartitions: uint32(*partitions),
+		RetentionInterval: *retCheck,
+		SessionTimeout:    *session,
+	}
+	cfg.Log.Segment.MaxStoreBytes = *segBytes
+	cfg.Log.Retention.MaxBytes = *retBytes
+	cfg.Log.Retention.MaxAge = *retAge
+	cfg.Log.SyncEvery = *syncEvery
+
+	b, err := broker.Open(cfg)
 	if err != nil {
 		return err
 	}
-	defer l.Close()
+	defer b.Close()
 
 	lis, err := net.Listen("tcp", *addr)
 	if err != nil {
 		return err
 	}
-	gs := server.NewGRPCServer(l)
+	gs := server.NewGRPCServer(b)
 
 	// Standard gRPC health checks (used by Kubernetes probes in week 10) and
 	// reflection (lets tools like grpcurl discover the API).
@@ -96,7 +121,7 @@ func serve(ctx context.Context, args []string) error {
 
 	errc := make(chan error, 1)
 	go func() { errc <- gs.Serve(lis) }()
-	fmt.Fprintf(os.Stderr, "mq: serving on %s, data in %s (next offset %d)\n", lis.Addr(), *dir, l.NextOffset())
+	fmt.Fprintf(os.Stderr, "mq: serving on %s, data in %s, %d topic(s)\n", lis.Addr(), *dir, len(b.Topics()))
 
 	select {
 	case err := <-errc:
@@ -115,13 +140,73 @@ func serve(ctx context.Context, args []string) error {
 	case <-time.After(5 * time.Second):
 		gs.Stop()
 	}
-	return l.Close() // flushes buffered writes
+	return b.Close() // flushes buffered writes
+}
+
+func dial(fs *flag.FlagSet) *string {
+	return fs.String("addr", "localhost:9092", "broker address")
+}
+
+func topics(ctx context.Context, args []string) error {
+	if len(args) == 0 {
+		return errors.New(`usage: mq topics list | mq topics create NAME [--partitions N]`)
+	}
+	switch args[0] {
+	case "list":
+		fs := flag.NewFlagSet("topics list", flag.ExitOnError)
+		addr := dial(fs)
+		fs.Parse(args[1:])
+		c, err := client.New(*addr)
+		if err != nil {
+			return err
+		}
+		defer c.Close()
+		list, err := c.ListTopics(ctx)
+		if err != nil {
+			return err
+		}
+		tw := tabwriter.NewWriter(os.Stdout, 0, 4, 2, ' ', 0)
+		fmt.Fprintln(tw, "TOPIC\tPARTITION\tLOWEST\tNEXT")
+		for _, t := range list {
+			for _, p := range t.Partitions {
+				fmt.Fprintf(tw, "%s\t%d\t%d\t%d\n", t.Name, p.Partition, p.LowestOffset, p.NextOffset)
+			}
+		}
+		return tw.Flush()
+
+	case "create":
+		fs := flag.NewFlagSet("topics create", flag.ExitOnError)
+		addr := dial(fs)
+		partitions := fs.Uint("partitions", 3, "number of partitions")
+		if len(args) < 2 || strings.HasPrefix(args[1], "-") {
+			return errors.New("usage: mq topics create NAME [--partitions N]")
+		}
+		name := args[1]
+		fs.Parse(args[2:])
+		c, err := client.New(*addr)
+		if err != nil {
+			return err
+		}
+		defer c.Close()
+		t, err := c.CreateTopic(ctx, name, uint32(*partitions))
+		if err != nil {
+			return err
+		}
+		fmt.Printf("created topic %q with %d partitions\n", t.Name, len(t.Partitions))
+		return nil
+	}
+	return fmt.Errorf("unknown topics command %q (use list or create)", args[0])
 }
 
 func produce(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("produce", flag.ExitOnError)
-	addr := fs.String("addr", "localhost:9092", "server address")
+	addr := dial(fs)
+	topic := fs.String("topic", "", "topic to produce to (required)")
+	key := fs.String("key", "", "record key: same key = same partition = ordered (default: round-robin)")
 	fs.Parse(args)
+	if *topic == "" {
+		return errors.New("--topic is required")
+	}
 
 	c, err := client.New(*addr)
 	if err != nil {
@@ -129,12 +214,16 @@ func produce(ctx context.Context, args []string) error {
 	}
 	defer c.Close()
 
+	var k []byte
+	if *key != "" {
+		k = []byte(*key)
+	}
 	send := func(msg string) error {
-		off, err := c.Produce(ctx, []byte(msg))
+		pos, err := c.Produce(ctx, *topic, k, []byte(msg))
 		if err != nil {
 			return err
 		}
-		fmt.Printf("offset %d\n", off)
+		fmt.Printf("partition %d offset %d\n", pos.Partition, pos.Offset)
 		return nil
 	}
 
@@ -157,10 +246,16 @@ func produce(ctx context.Context, args []string) error {
 
 func consume(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("consume", flag.ExitOnError)
-	addr := fs.String("addr", "localhost:9092", "server address")
-	from := fs.Uint64("from", 0, "offset to start from")
-	follow := fs.Bool("follow", false, "keep waiting for new records (like tail -f)")
+	addr := dial(fs)
+	topic := fs.String("topic", "", "topic to consume (required)")
+	group := fs.String("group", "", "consumer group: share the topic's partitions with other members")
+	partition := fs.Uint("partition", 0, "partition to read (without --group)")
+	from := fs.Uint64("from", 0, "offset to start from (without --group)")
+	follow := fs.Bool("follow", false, "keep waiting for new records, like tail -f (without --group)")
 	fs.Parse(args)
+	if *topic == "" {
+		return errors.New("--topic is required")
+	}
 
 	c, err := client.New(*addr)
 	if err != nil {
@@ -168,23 +263,37 @@ func consume(ctx context.Context, args []string) error {
 	}
 	defer c.Close()
 
-	printRecord := func(off uint64, value []byte) error {
-		fmt.Printf("%d\t%s\n", off, value)
-		return nil
+	printRecord := func(r client.Record) {
+		fmt.Printf("p%d/%d\t%s\t%s\n", r.Partition, r.Offset, r.Key, r.Value)
 	}
 
-	if *follow {
-		return c.Subscribe(ctx, *from, printRecord)
+	if *group != "" {
+		g := c.NewGroupConsumer(*group, *topic, func(_ context.Context, r client.Record) error {
+			printRecord(r)
+			return nil
+		})
+		g.OnAssign = func(a client.Assignment) {
+			fmt.Fprintf(os.Stderr, "mq: %s generation %d: partitions %v\n", a.MemberID, a.Generation, a.Partitions)
+		}
+		return g.Run(ctx)
 	}
-	// Without --follow: read until the end of the log, then exit.
+
+	p := uint32(*partition)
+	if *follow {
+		return c.Subscribe(ctx, *topic, p, *from, func(r client.Record) error {
+			printRecord(r)
+			return nil
+		})
+	}
+	// Without --follow: read to the end of the partition, then exit.
 	for off := *from; ; off++ {
-		value, err := c.Consume(ctx, off)
+		r, err := c.Consume(ctx, *topic, p, off)
 		if errors.Is(err, client.ErrOffsetOutOfRange) {
 			return nil
 		}
 		if err != nil {
 			return err
 		}
-		printRecord(off, value)
+		printRecord(r)
 	}
 }
