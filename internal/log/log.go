@@ -1,6 +1,8 @@
 package log
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -11,6 +13,9 @@ import (
 	"sync"
 	"time"
 )
+
+// ErrClosed is returned by operations on a closed Log.
+var ErrClosed = errors.New("log closed")
 
 // Log is an ordered list of segments that together hold one partition.
 //
@@ -29,6 +34,12 @@ type Log struct {
 	segments []*segment // sorted by baseOffset
 	active   *segment   // == segments[len(segments)-1]
 	unsynced int        // appends since the last fsync
+	closed   bool
+
+	// notify is closed (waking every WaitFor caller) on the next Append, then
+	// set back to nil. It only exists while someone is waiting, so appends pay
+	// nothing when there are no streaming consumers.
+	notify chan struct{}
 }
 
 // NewLog opens the log in dir, creating it if needed. Existing segments are
@@ -96,6 +107,9 @@ func (l *Log) addSegment(base uint64) error {
 func (l *Log) Append(record []byte) (uint64, error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	if l.closed {
+		return 0, ErrClosed
+	}
 
 	if l.active.IsMaxed() {
 		// Make the old segment fully durable before moving on, so only the
@@ -122,13 +136,53 @@ func (l *Log) Append(record []byte) (uint64, error) {
 			l.unsynced = 0
 		}
 	}
+	l.wakeWaiters()
 	return off, nil
+}
+
+// wakeWaiters wakes every WaitFor caller. Must hold l.mu (write).
+func (l *Log) wakeWaiters() {
+	if l.notify != nil {
+		close(l.notify)
+		l.notify = nil
+	}
+}
+
+// WaitFor blocks until offset off exists in the log, ctx is done, or the log
+// is closed. Streaming consumers use it to wait at the end of the log without
+// polling.
+func (l *Log) WaitFor(ctx context.Context, off uint64) error {
+	for {
+		l.mu.Lock()
+		if l.closed {
+			l.mu.Unlock()
+			return ErrClosed
+		}
+		if off < l.active.nextOffset {
+			l.mu.Unlock()
+			return nil
+		}
+		if l.notify == nil {
+			l.notify = make(chan struct{})
+		}
+		ch := l.notify
+		l.mu.Unlock()
+
+		select {
+		case <-ch: // something was appended (or the log closed): re-check
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
 }
 
 // Read returns the record at offset off.
 func (l *Log) Read(off uint64) ([]byte, error) {
 	l.mu.RLock()
 	defer l.mu.RUnlock()
+	if l.closed {
+		return nil, ErrClosed
+	}
 
 	// First segment whose base is > off; the one before it may hold off.
 	i := sort.Search(len(l.segments), func(i int) bool {
@@ -145,22 +199,31 @@ func (l *Log) Read(off uint64) ([]byte, error) {
 func (l *Log) Sync() error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	if l.closed {
+		return ErrClosed
+	}
 	l.unsynced = 0
 	return l.active.Sync()
 }
 
-// LowestOffset is the oldest offset still stored.
+// LowestOffset is the oldest offset still stored (0 once closed).
 func (l *Log) LowestOffset() uint64 {
 	l.mu.RLock()
 	defer l.mu.RUnlock()
+	if l.closed {
+		return 0
+	}
 	return l.segments[0].baseOffset
 }
 
 // NextOffset is the offset the next Append will get. (Highest stored offset
-// is NextOffset()-1 when the log is non-empty.)
+// is NextOffset()-1 when the log is non-empty.) Returns 0 once closed.
 func (l *Log) NextOffset() uint64 {
 	l.mu.RLock()
 	defer l.mu.RUnlock()
+	if l.closed {
+		return 0
+	}
 	return l.active.nextOffset
 }
 
@@ -187,6 +250,9 @@ func (l *Log) sizeLocked() uint64 {
 func (l *Log) ApplyRetention(now time.Time) (int, error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	if l.closed {
+		return 0, ErrClosed
+	}
 
 	r := l.Config.Retention
 	removed := 0
@@ -226,6 +292,8 @@ func (l *Log) Close() error {
 		}
 	}
 	l.segments, l.active = nil, nil
+	l.closed = true
+	l.wakeWaiters() // blocked WaitFor calls return ErrClosed
 	return firstErr
 }
 

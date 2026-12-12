@@ -2,6 +2,7 @@ package log
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -192,5 +193,64 @@ func BenchmarkLogAppend(b *testing.B) {
 				}
 			}
 		})
+	}
+}
+
+func TestLogWaitFor(t *testing.T) {
+	l, err := NewLog(t.TempDir(), smallLogConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	appendN(t, l, 1)
+
+	// Already present: returns immediately.
+	if err := l.WaitFor(context.Background(), 0); err != nil {
+		t.Fatalf("WaitFor(existing) = %v", err)
+	}
+
+	// Not present yet: blocks until another goroutine appends it.
+	done := make(chan error, 1)
+	go func() { done <- l.WaitFor(context.Background(), 1) }()
+	select {
+	case err := <-done:
+		t.Fatalf("WaitFor returned early: %v", err)
+	case <-time.After(50 * time.Millisecond):
+	}
+	appendN(t, l, 1)
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("WaitFor after append = %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("WaitFor did not wake up after append")
+	}
+
+	// Context deadline is respected.
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	if err := l.WaitFor(ctx, 100); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("WaitFor with deadline = %v, want DeadlineExceeded", err)
+	}
+
+	// Closing the log wakes waiters with ErrClosed.
+	go func() { done <- l.WaitFor(context.Background(), 100) }()
+	time.Sleep(20 * time.Millisecond)
+	if err := l.Close(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-done:
+		if !errors.Is(err, ErrClosed) {
+			t.Fatalf("WaitFor on close = %v, want ErrClosed", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("WaitFor did not wake up on Close")
+	}
+	if _, err := l.Append(rec(0)); !errors.Is(err, ErrClosed) {
+		t.Fatalf("Append after Close = %v, want ErrClosed", err)
+	}
+	if _, err := l.Read(0); !errors.Is(err, ErrClosed) {
+		t.Fatalf("Read after Close = %v, want ErrClosed", err)
 	}
 }

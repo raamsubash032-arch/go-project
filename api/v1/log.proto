@@ -1,0 +1,45 @@
+syntax = "proto3";
+
+// Wire API for the mq server. Changing it: only ADD fields with new numbers;
+// never reuse or renumber a field, or old clients will misread messages.
+package log.v1;
+
+option go_package = "github.com/raamsubash032-arch/go-project/api/v1;logv1";
+
+// A record as clients see it.
+message Record {
+  bytes value = 1;
+  uint64 offset = 2; // set by the server; ignored on produce
+}
+
+message ProduceRequest {
+  bytes value = 1;
+}
+
+message ProduceResponse {
+  uint64 offset = 1;
+}
+
+message ConsumeRequest {
+  uint64 offset = 1;
+}
+
+message ConsumeResponse {
+  Record record = 1;
+}
+
+service Log {
+  // Append one record; returns its offset.
+  rpc Produce(ProduceRequest) returns (ProduceResponse);
+
+  // Read the record at an offset. OUT_OF_RANGE if it doesn't exist (yet).
+  rpc Consume(ConsumeRequest) returns (ConsumeResponse);
+
+  // Stream records starting at an offset. When the consumer catches up, the
+  // stream waits for new records instead of ending (like a Kafka consumer).
+  rpc ConsumeStream(ConsumeRequest) returns (stream ConsumeResponse);
+
+  // High-throughput produce: many records over one stream, one response per
+  // record, in order. Avoids a network round trip per message.
+  rpc ProduceStream(stream ProduceRequest) returns (stream ProduceResponse);
+}

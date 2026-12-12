@@ -76,3 +76,43 @@ Deleting whole files is O(1) and needs no compaction. Age is the segment's
 modification time = the time of its newest record, so a segment expires only
 when *all* its records are older than MaxAge. `now` is a parameter so tests
 can control time.
+
+## Week 3
+
+### gRPC + Protobuf instead of a hand-rolled TCP protocol
+Gets streaming, deadlines, cancellation, status codes, HTTP/2 multiplexing and
+generated clients for free. Cost: ~35 µs per unary call on localhost and some
+allocation overhead. Kafka uses a custom binary protocol for the last bit of
+speed; a custom protocol is a possible week 9 experiment, not a starting point.
+
+### Streaming consume waits instead of polling
+`Log.WaitFor` blocks on a channel that the next Append closes (a broadcast).
+The channel is created only when someone is waiting, so appends cost nothing
+extra when there are no streaming consumers. Polling would either add latency
+(long interval) or burn CPU (short interval).
+
+### Storage errors become gRPC status codes
+OutOfRange = "not written yet or deleted by retention", DataLoss = corrupt
+record, Unavailable = shutting down. Clients branch on codes, never on error
+strings. The client library wraps the status (errors.Join) so callers can use
+both `errors.Is(err, client.ErrOffsetOutOfRange)` and `status.Code(err)`.
+
+### ProduceStream for throughput
+One RPC per message spends most of its time on the network round trip
+(~29k msgs/s). A bidirectional stream pipelines requests: ~750k msgs/s, 26×
+faster, responses still in order. The client sends and receives in separate
+goroutines so large batches can't deadlock on full network buffers.
+
+### Graceful shutdown with a deadline
+GracefulStop waits for in-flight RPCs, but a streaming consumer never ends on
+its own, so after 5 s the server force-stops. Then Log.Close flushes buffered
+writes. Closing the log also wakes blocked WaitFor calls (ErrClosed).
+
+### Health checks and reflection from day one
+The standard gRPC health service is what Kubernetes probes use (week 10);
+reflection lets `grpcurl` explore the API without the .proto file.
+
+### Value-only records for now
+Keys, topics and partitions arrive in week 4 as *new* proto fields. Protobuf
+lets us add fields without breaking old clients, as long as field numbers
+are never reused.
