@@ -1,5 +1,7 @@
 # go-project (mq) — a distributed commit log in Go
 
+[![CI](https://github.com/raamsubash032-arch/go-project/actions/workflows/ci.yml/badge.svg)](https://github.com/raamsubash032-arch/go-project/actions/workflows/ci.yml)
+
 A Kafka-style distributed message queue built from scratch: segmented
 append-only storage, partitioned topics, consumer groups, Raft replication,
 and chaos-tested durability.
