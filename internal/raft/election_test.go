@@ -3,7 +3,6 @@ package raft
 import (
 	"context"
 	"math/rand/v2"
-	"path/filepath"
 	"testing"
 	"time"
 )
@@ -183,7 +182,11 @@ func TestVoteRules(t *testing.T) {
 
 func TestVotePersistsAcrossRestart(t *testing.T) {
 	ctx := context.Background()
-	storage := NewFileStorage(filepath.Join(t.TempDir(), "raft-state.json"))
+	storage, err := NewFileStorage(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer storage.Close()
 
 	n := isolatedNode(t, storage)
 	if r, _ := n.HandleRequestVote(ctx, RequestVoteArgs{Term: 7, CandidateID: "a"}); !r.VoteGranted {
@@ -227,7 +230,11 @@ func TestAppendEntriesRules(t *testing.T) {
 }
 
 func TestFileStorage(t *testing.T) {
-	s := NewFileStorage(filepath.Join(t.TempDir(), "state.json"))
+	s, err := NewFileStorage(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
 	if hs, err := s.LoadState(); err != nil || hs != (HardState{}) {
 		t.Fatalf("empty load = %+v, %v", hs, err)
 	}

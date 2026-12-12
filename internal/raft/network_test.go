@@ -157,12 +157,21 @@ type cluster struct {
 	t        *testing.T
 	nw       *network
 	ids      []string
+	nodesMu  sync.RWMutex // guards nodes writes vs. reads from other goroutines
 	nodes    map[string]*Node
 	storages map[string]*MemoryStorage
 
 	// Election Safety checker: every leader ever observed, per term.
 	mu            sync.Mutex
 	leadersByTerm map[uint64]map[string]bool
+
+	// State Machine Safety checker: what each node applied, and what was
+	// applied at each index by anyone. Two different values at one index =
+	// a Raft safety violation.
+	applied   map[string]map[uint64]string // node -> index -> data
+	lastApply map[string]uint64            // node -> last applied index
+	committed map[uint64]string            // index -> data (first applier wins)
+	appliers  sync.WaitGroup
 }
 
 // Test timing: shorter than production defaults so tests run fast, but with
@@ -181,6 +190,9 @@ func newCluster(t *testing.T, size int) *cluster {
 		nodes:         map[string]*Node{},
 		storages:      map[string]*MemoryStorage{},
 		leadersByTerm: map[uint64]map[string]bool{},
+		applied:       map[string]map[uint64]string{},
+		lastApply:     map[string]uint64{},
+		committed:     map[uint64]string{},
 	}
 	for i := 0; i < size; i++ {
 		c.ids = append(c.ids, fmt.Sprintf("n%d", i))
@@ -193,6 +205,7 @@ func newCluster(t *testing.T, size int) *cluster {
 		for _, n := range c.nodes {
 			n.Stop()
 		}
+		c.appliers.Wait()
 		c.checkElectionSafety()
 	})
 	return c
@@ -220,9 +233,84 @@ func (c *cluster) start(id string) {
 	if err != nil {
 		c.t.Fatal(err)
 	}
+	c.nodesMu.Lock()
 	c.nodes[id] = n
+	c.nodesMu.Unlock()
 	c.nw.register(id, n)
+
+	// A restarted node rebuilds its state machine by re-applying from index 1.
+	c.mu.Lock()
+	c.applied[id] = map[uint64]string{}
+	c.lastApply[id] = 0
+	c.mu.Unlock()
+	c.appliers.Add(1)
+	go c.collectApplies(id, n.Apply())
+
 	n.Start()
+}
+
+func (c *cluster) collectApplies(id string, ch <-chan ApplyMsg) {
+	defer c.appliers.Done()
+	for m := range ch {
+		c.mu.Lock()
+		if m.Index <= c.lastApply[id] {
+			c.t.Errorf("ORDER VIOLATED: %s applied index %d after %d", id, m.Index, c.lastApply[id])
+		}
+		c.lastApply[id] = m.Index
+		c.applied[id][m.Index] = string(m.Data)
+		if prev, ok := c.committed[m.Index]; ok && prev != string(m.Data) {
+			c.t.Errorf("STATE MACHINE SAFETY VIOLATED: index %d applied as %q on %s, but %q elsewhere",
+				m.Index, m.Data, id, prev)
+		}
+		c.committed[m.Index] = string(m.Data)
+		c.mu.Unlock()
+	}
+}
+
+// nApplied counts nodes that applied exactly `data` at `index`.
+func (c *cluster) nApplied(index uint64, data string) int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	count := 0
+	for _, m := range c.applied {
+		if m[index] == data {
+			count++
+		}
+	}
+	return count
+}
+
+// one submits data and waits until at least `expected` nodes applied it.
+// Like a real client, it tries every node until it finds the leader, and
+// retries if a leader accepted the entry but lost it (e.g. it was isolated).
+func (c *cluster) one(data string, expected int) uint64 {
+	c.t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	start := 0
+	for time.Now().Before(deadline) {
+		for i := range c.ids {
+			id := c.ids[(start+i)%len(c.ids)]
+			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+			index, _, err := c.nodes[id].Propose(ctx, []byte(data))
+			cancel()
+			if err != nil {
+				continue // not the leader, or stopped
+			}
+			// Found a leader: wait for the entry to be applied widely enough.
+			wait := time.Now().Add(2 * time.Second)
+			for time.Now().Before(wait) {
+				if c.nApplied(index, data) >= expected {
+					return index
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+			break // lost (leader deposed?): try again
+		}
+		start++
+		time.Sleep(50 * time.Millisecond)
+	}
+	c.t.Fatalf("one(%q, %d): not committed in time", data, expected)
+	return 0
 }
 
 // crash stops a node abruptly; restart brings it back with its persisted state.
@@ -232,6 +320,14 @@ func (c *cluster) crash(id string) {
 }
 
 func (c *cluster) restart(id string) { c.start(id) }
+
+// proposeTo proposes on node id; safe to call from any goroutine.
+func (c *cluster) proposeTo(ctx context.Context, id, data string) {
+	c.nodesMu.RLock()
+	n := c.nodes[id]
+	c.nodesMu.RUnlock()
+	n.Propose(ctx, []byte(data))
+}
 
 func (c *cluster) observe(s State) {
 	if s.Role != Leader {

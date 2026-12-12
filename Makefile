@@ -17,7 +17,7 @@ test:            ## run unit tests
 race:            ## run tests with the race detector (do this daily)
 	go test -race -count=1 ./...
 
-stress:          ## run the Raft suite 160 times across 8 parallel processes
+stress:          ## run the Raft suite 160 times across 8 parallel processes (~10 min)
 	go test -c -o bin/raft.test ./internal/raft/
 	cd internal/raft && for i in 1 2 3 4 5 6 7 8; do \
 		../../bin/raft.test -test.count=20 > ../../bin/stress-$$i.log 2>&1 & \

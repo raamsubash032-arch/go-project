@@ -211,3 +211,50 @@ AFTER the receiver processed the request (the realistic hard case). Every
 state change on every node is recorded, and at the end of each test we assert
 Election Safety: at most one leader in any term, ever, not just at the end.
 `make stress` runs the suite 160 times in parallel to shake out timing bugs.
+
+## Week 6
+
+### Log replication follows Figure 2 literally
+Consistency check on `PrevLogIndex/PrevLogTerm`; truncate only at a REAL
+conflict (same index, different term). Truncating on a mere duplicate is a
+classic bug: a delayed old AppendEntries would delete entries a newer one
+added. A dedicated test sends such a duplicate.
+
+### Commit only current-term entries by counting (§5.4.2, Figure 8)
+A leader may not mark an old-term entry committed just because it's on a
+majority: a later leader could still overwrite it. Old entries are committed
+indirectly once a current-term entry after them commits. Every new leader
+appends a **no-op** so this happens immediately, without waiting for a client.
+
+### Fast backup with conflict hints
+On rejection the follower returns the conflicting term and its first index
+for that term; the leader skips a whole term per round trip instead of one
+entry. Tested with two nodes holding 50 conflicting entries each.
+
+### Commit index is volatile; Apply replays from index 1 after a restart
+As in the paper. The state machine (the broker, week 7) rebuilds from the log.
+Snapshots / log compaction would avoid replaying everything; future work.
+
+### Applier goroutine, separate from the event loop
+Committed entries go into a queue drained by a dedicated goroutine, so a slow
+consumer of `Apply()` can never stall heartbeats or elections. No-op entries
+are filtered out there.
+
+### One AppendEntries in flight per follower
+Simplifies reasoning about replies; a success immediately triggers the next
+batch, so catching up is still fast. Pipelining (several in flight) is a
+possible later optimization.
+
+### Durable log reuses week 2's techniques
+Each record: length + CRC32-C + index + term + type + data, fsynced before
+acknowledging. A torn tail is detected by checksum and truncated on load;
+suffix truncation is a file truncate at a remembered byte offset.
+
+### Safety assertions in production code
+The node refuses to overwrite a committed entry or to accept a second leader
+in its own term, returning a `SAFETY` error instead of silently corrupting
+state. Tests watch for these, plus the two global safety checkers.
+
+### Performance: ~390k commits/s in memory, ~157/s with fsync
+Every proposal currently waits for its own fsync on the leader, and followers
+fsync per batch. Batching proposals (group commit) is the week 7 fix.

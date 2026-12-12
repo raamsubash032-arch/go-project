@@ -6,7 +6,7 @@ A Kafka-style distributed message queue built from scratch: segmented
 append-only storage, partitioned topics, consumer groups, Raft replication,
 and chaos-tested durability.
 
-> Status: **Week 5 — Raft leader election** ✅ (not yet wired into the broker: week 7)
+> Status: **Week 6 — Raft log replication** ✅ (not yet wired into the broker: week 7)
 
 ## Quick start
 
@@ -70,7 +70,7 @@ API: [`api/v1/broker.proto`](api/v1/broker.proto).
 - **Streaming:** consumers that catch up wait on `Log.WaitFor` (a channel
   broadcast on append; no polling).
 
-### Raft (leader election)
+### Raft (election + log replication)
 
 ```
          timeout, no heartbeat                 majority of votes
@@ -80,12 +80,26 @@ API: [`api/v1/broker.proto`](api/v1/broker.proto).
     └───────────── sees higher term / loses quorum (CheckQuorum) ───┘
 ```
 
+```
+ client ── Propose(data) ──▶ leader log  [1 2 3 4 5]──AppendEntries──▶ follower logs
+                                          committed ▲ once on a majority
+ every node ◀── Apply() channel: 1, 2, 3 ... same entries, same order
+```
+
 One goroutine per node owns all Raft state (an event loop): RPCs, timers and
 replies arrive over channels, so the algorithm reads like the paper with no
-locks. Term and vote are fsynced before any reply. Tests run clusters of 1–7
-nodes on a fake network that drops (20%), delays and partitions messages, and
-check **Election Safety** (at most one leader per term) across every state
-change. The suite passed 160 consecutive runs under parallel CPU load.
+locks. Term, vote and log entries are fsynced before any reply. Followers
+reject entries that don't match the leader's log and truncate real conflicts;
+the leader backs up a whole term at a time using conflict hints. Entries are
+committed only by counting replicas of current-term entries (§5.4.2), with a
+no-op appended by every new leader.
+
+Tests run clusters of 1–7 nodes on a fake network that drops, delays and
+partitions messages, plus a chaos test (random crashes, restarts, partitions
+and loss while clients propose). Two checkers run on every test:
+**Election Safety** (at most one leader per term) and **State Machine Safety**
+(no two nodes ever apply different data at the same index). The 24-test suite
+passed 160 consecutive runs under parallel CPU load.
 
 ### Storage engine
 
@@ -130,9 +144,11 @@ tail. Tested with a real `SIGKILL` mid-write (`crash_test.go`).
 | `client/client.go` | Go client: topics, `Produce`, `ProduceBatch`, `Consume`, `Subscribe` |
 | `client/group.go` | `GroupConsumer`: heartbeats, rebalances, periodic commits |
 | `cmd/mq/main.go` | `mq serve / topics / produce / consume`; health checks, graceful shutdown |
-| `internal/raft/node.go` | Raft node: event loop, elections, heartbeats, CheckQuorum |
-| `internal/raft/storage.go` | Durable term + vote (atomic file writes) |
-| `internal/raft/network_test.go` | Fake network (drop, delay, partition) + election-safety checker |
+| `internal/raft/node.go` | Raft node: event loop, elections, log replication, commit, CheckQuorum |
+| `internal/raft/types.go` | Entries, RPC messages, `Propose` / `Apply` API |
+| `internal/raft/storage.go` | Durable term, vote and log (checksummed log file, torn-tail repair) |
+| `internal/raft/network_test.go` | Fake network + Election Safety and State Machine Safety checkers |
+| `internal/raft/replication_test.go` | Replication tests, including a chaos test |
 | `internal/log/store.go` | Append-only file of checksummed (CRC32-C) records, buffered writes |
 | `internal/log/index.go` | Memory-mapped offset → position index |
 | `internal/log/segment.go` | Store + index; offsets; crash recovery |
@@ -154,10 +170,13 @@ Record real numbers from `make bench` here (machine, Go version, message size).
 | 2026-12-12 | Week 3, gRPC `ProduceStream`, batches of 1000 | ~750k msgs/s (193 MB/s) | 1,327 |
 | 2026-12-12 | Week 4, unary via broker (topic + key encoding) | ~28k msgs/s | 35,508 |
 | 2026-12-12 | Week 4, batches of 1000 via broker | ~650k msgs/s (167 MB/s) | 1,532 |
+| 2026-12-12 | Week 6, Raft 3-node commit, in-memory storage | ~390k commits/s | 2,545 |
+| 2026-12-12 | Week 6, Raft 3-node commit, fsynced log files | ~157 commits/s | 6,382,721 |
 
 All: 256 B messages, Apple M5, Go 1.27.5, macOS (`fsync` = `F_FULLFSYNC`).
 Takeaway: durability costs ~14,000× per record when every write is synced.
-Group commit (week 7) is how we get that back. Over the network, streaming
+Group commit (week 7) is how we get that back; the Raft numbers show the same
+story (every proposal currently waits for its own fsync on the leader). Over the network, streaming
 a batch is ~26× faster than one RPC per message: the round trip dominates.
 
 ## Roadmap
@@ -167,24 +186,21 @@ a batch is ~26× faster than one RPC per message: the round trip dominates.
 - [x] **Week 3** — gRPC API, client library, CLI, streaming consume, end-to-end tests
 - [x] **Week 4** — topics, partitions, keys, consumer groups, committed offsets, background retention
 - [x] **Week 5** — Raft leader election, persistence, CheckQuorum, fault-injection tests
-- [ ] **Week 6** — Raft log replication
+- [x] **Week 6** — Raft log replication, durable log, fast backup, chaos test
 - [ ] **Week 7** — multi-node cluster, acks, idempotent producer
 - [ ] **Week 8** — chaos testing harness
 - [ ] **Week 9** — profiling, metrics, Kafka comparison
 - [ ] **Week 10** — Docker/Kubernetes, demo video, write-up
 
-## Week 6 starting points (Raft log replication)
+## Week 7 starting points (a replicated broker)
 
-1. Log entries `{Index, Term, Data}`; persist them with the hard state (reuse
-   `internal/log` or a simple append-only file).
-2. `AppendEntries` gains `PrevLogIndex`, `PrevLogTerm`, `Entries`, `LeaderCommit`;
-   followers reject on mismatch and truncate conflicting entries.
-3. Leader keeps `nextIndex[]` / `matchIndex[]` per follower; backs off on rejection.
-4. Commit rule: an entry from the CURRENT term stored on a majority (paper §5.4.2,
-   Figure 8). Fill in `lastLogIndex/lastLogTerm` so the election restriction works.
-5. `Propose(data)` on the leader; committed entries delivered in order on an
-   `Apply` channel. Test: every node applies the same entries in the same order,
-   through crashes, partitions and an unreliable network.
+1. gRPC transport for Raft: `RequestVote` / `AppendEntries` as RPCs between brokers.
+2. The broker becomes a Raft state machine: `Produce` → `Propose`; apply committed
+   entries to the partition logs on every node, in order.
+3. Group commit: batch many proposals into one append + one fsync.
+4. Routing: followers redirect producers to the leader (`NotLeaderError.Leader`).
+5. `acks` modes: return after the leader's write, or after commit on a majority.
+6. Docker Compose with 3 brokers; kill the leader during a produce loop and lose nothing.
 
 ## Platform
 
