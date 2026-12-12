@@ -1,4 +1,4 @@
-# mq — a distributed commit log in Go
+# go-project (mq) — a distributed commit log in Go
 
 A Kafka-style distributed message queue built from scratch: segmented
 append-only storage, partitioned topics, consumer groups, Raft replication,
