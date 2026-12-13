@@ -6,7 +6,8 @@ A Kafka-style distributed message queue built from scratch: segmented
 append-only storage, partitioned topics, consumer groups, Raft replication,
 and chaos-tested durability.
 
-> Status: **Week 7a — 3-broker replicated cluster** ✅ (kill the leader mid-stream: no acknowledged write is lost)
+> Status: **Week 7 — replicated cluster with group commit and exactly-once produce** ✅
+> (kill the leader under load: every acknowledged write stored once, on every broker)
 
 ## Quick start
 
@@ -30,6 +31,27 @@ p1/0	user-1	o1
 ```
 
 ### A 3-broker cluster
+
+In Docker (brokers on ports 9101–9103):
+
+```bash
+make docker-up
+./bin/mq produce --addr localhost:9101,localhost:9102,localhost:9103 --topic orders hello
+make demo           # kill -9 the leader during a 2000-message produce, then verify every broker
+```
+
+```
+== kill -9 the leader (n1) after 296 acknowledged writes
+   new leader: n3; producer still going: 380 acknowledged
+== restarting n1
+   producer done: 1500 acknowledged
+   n1: 1500 records   n2: 1500 records   n3: 1500 records
+PASS: 1500 acknowledged, 1500 stored on every broker: nothing lost, nothing duplicated
+```
+
+(`MODE=local make demo` runs the same script with local processes instead of Docker.)
+
+By hand, without Docker:
 
 ```bash
 P=n1=localhost:9101,n2=localhost:9102,n3=localhost:9103
@@ -66,6 +88,7 @@ make bench    # storage and network benchmarks
 make proto    # regenerate gRPC code after editing api/v1/broker.proto
 make stress   # run the Raft suite 160 times in parallel (8 × 20)
 make stress-cluster   # run the 3-broker cluster suite 80 times (race detector)
+make demo     # kill the leader under load in Docker (MODE=local make demo: no Docker)
 ```
 
 ## Architecture (so far)
@@ -119,11 +142,20 @@ API: [`api/v1/broker.proto`](api/v1/broker.proto).
   majority has fsynced it, so partition logs don't fsync. On restart Raft
   replays from index 1; each stored record carries the Raft index that wrote
   it, so entries already applied are skipped (replay is idempotent).
+- **Group commit.** Produce requests queue on the leader; one batcher turns
+  everything queued into a single Raft entry (one fsync), and the next batch
+  fills while that one is written. `ProduceStream` is pipelined into the same
+  queue. Batches grow with load: 1 record per entry for a single producer,
+  ~56 for 256 concurrent producers, thousands for a stream.
 - **Routing.** Writes and group calls on a follower fail with `Unavailable`
   plus the leader's address in a gRPC trailer; the client follows it, or
-  tries the next broker with backoff during an election. Produce retries make
-  delivery **at-least-once** in a cluster (a crash between commit and reply
-  means the retry writes again; see the roadmap for idempotent producers).
+  tries the next broker with backoff during an election.
+- **Exactly-once produce (idempotent producer).** Every client has a random
+  producer ID and numbers its messages; a retry reuses the number. The leader
+  answers a retry of an already-written message with its original position
+  (or joins the original if it's still in flight), after first making sure it
+  has applied everything committed before its term, so this holds across
+  failovers. Positions are rebuilt from the Raft log on restart.
 - **Consumer groups** are coordinated by the leader, in memory. After a
   failover members get "unknown member" from the new leader and rejoin;
   committed offsets are replicated, so they resume where they left off.
@@ -131,10 +163,12 @@ API: [`api/v1/broker.proto`](api/v1/broker.proto).
 
 Tests (`internal/cluster`) run 3 brokers in-process over real gRPC and kill
 them abruptly: replication, follower redirects, leader killed during a produce
-loop (every acknowledged write must be at its exact partition and offset on
-every replica), all brokers restarted (no duplicates from replay), and a
-consumer group surviving the loss of its coordinator. The suite passed 80
-consecutive runs under the race detector.
+loop (every acknowledged write at its exact partition and offset on every
+replica, and *stored exactly as many times as acknowledged*), all brokers
+restarted (no duplicates from replay; retries still recognized), retries
+across a failover, group commit actually batching, and a consumer group
+surviving the loss of its coordinator. The suite passed 80 consecutive runs
+under the race detector.
 
 ### Raft (election + log replication)
 
@@ -209,12 +243,15 @@ tail. Tested with a real `SIGKILL` mid-write (`crash_test.go`).
 | `internal/server/server.go` | gRPC service over a `Backend`; errors → gRPC status codes, leader redirects |
 | `internal/server/backend.go` | `Backend` interface: a standalone broker or a cluster node |
 | `internal/cluster/node.go` | Cluster node: proposes writes through Raft, applies committed commands to the broker |
-| `internal/cluster/command.go` | Replicated commands: create topic, produce, commit offset |
+| `internal/cluster/produce.go` | Group commit (the batcher) and idempotent-producer deduplication |
+| `internal/cluster/command.go` | Replicated commands; binary encoding for record batches |
 | `internal/cluster/transport.go` | Raft RPCs over gRPC (`raftpb/raft.proto`) |
 | `internal/cluster/cluster_test.go` | 3 in-process brokers: failover, redirects, replay, consumer groups |
 | `client/client.go` | Go client: topics, `Produce`, `ProduceBatch`, `Consume`, `Subscribe` |
 | `client/cluster.go` | Leader tracking, redirects, retries and read failover across brokers |
 | `client/group.go` | `GroupConsumer`: heartbeats, rebalances, periodic commits |
+| `Dockerfile`, `docker-compose.yml` | 3-broker cluster in Docker |
+| `scripts/demo-cluster.sh` | Kill the leader under load; verify nothing lost or duplicated |
 | `cmd/mq/main.go` | `mq serve / topics / produce / consume`; health checks, graceful shutdown |
 | `internal/raft/node.go` | Raft node: event loop, elections, log replication, commit, CheckQuorum |
 | `internal/raft/types.go` | Entries, RPC messages, `Propose` / `Apply` API |
@@ -246,12 +283,18 @@ Record real numbers from `make bench` here (machine, Go version, message size).
 | 2026-12-12 | Week 6, Raft 3-node commit, fsynced log files | ~157 commits/s | 6,382,721 |
 | 2026-12-13 | Week 7a, 3-broker cluster over gRPC, 1 producer (100 B) | ~95 msgs/s | 10,497,007 |
 | 2026-12-13 | Week 7a, 3-broker cluster over gRPC, 16 producers | ~141 msgs/s | 7,095,385 |
+| 2026-12-13 | Week 7b, group commit, 1 producer | ~95 msgs/s (1 record/entry) | 10,476,276 |
+| 2026-12-13 | Week 7b, group commit, 16 producers | ~510 msgs/s (3.8 records/entry) | 1,967,719 |
+| 2026-12-13 | Week 7b, group commit, 256 producers | ~7,300 msgs/s (56 records/entry) | 137,732 |
+| 2026-12-13 | Week 7b, group commit, one stream of 10,000 | ~163,000 msgs/s (16 MB/s) | 6,143 |
 
 All: 256 B messages, Apple M5, Go 1.27.5, macOS (`fsync` = `F_FULLFSYNC`).
 Takeaway: durability costs ~14,000× per record when every write is synced.
-Group commit (week 7b) is how we get that back; the Raft and cluster numbers
-show the same story: every proposal waits for its own fsync on the leader, so
-16 concurrent producers barely beat one. Over the network, streaming
+Group commit is how we get that back: in the replicated cluster it took a
+stream from ~141 to ~163,000 msgs/s (1,150×) with the same durability: every
+acknowledged record is fsynced on a majority. A lone producer still pays one
+round of fsyncs per record (~10 ms); that's latency, which only parallel
+leader/follower disk writes (Raft §10.2.1) or faster disks reduce. Over the network, streaming
 a batch is ~26× faster than one RPC per message: the round trip dominates.
 
 ## Roadmap
@@ -263,21 +306,23 @@ a batch is ~26× faster than one RPC per message: the round trip dominates.
 - [x] **Week 5** — Raft leader election, persistence, CheckQuorum, fault-injection tests
 - [x] **Week 6** — Raft log replication, durable log, fast backup, chaos test
 - [x] **Week 7a** — Raft over gRPC, broker as a replicated state machine, leader redirects, client failover
-- [ ] **Week 7b** — group commit, acks modes, Docker Compose cluster, idempotent producer
+- [x] **Week 7b** — group commit (1,150× for streams), idempotent producer (exactly-once produce), Docker Compose cluster + kill-the-leader demo
 - [ ] **Week 8** — chaos testing harness
 - [ ] **Week 9** — profiling, metrics, Kafka comparison
 - [ ] **Week 10** — Docker/Kubernetes, demo video, write-up
 
-## Week 7b next steps
+## Week 8 starting points (chaos testing)
 
-1. Group commit: batch concurrent proposals (and `ProduceStream` messages) into
-   one Raft entry, so one fsync covers many records. Target: 100× the ~141 msgs/s.
-2. `acks` modes: `acks=1` (leader's write) vs `acks=all` (majority commit, today).
-3. Idempotent producer: producer ID + sequence numbers, deduplicated in apply,
-   turning cluster produce from at-least-once into exactly-once.
-4. Docker Compose with 3 brokers (`--advertise-addr` so leader hints work
-   across the container network) and a scripted kill-the-leader demo.
-5. Raft snapshots, so the Raft log doesn't grow forever.
+1. A chaos harness: a long-running produce/consume workload against the
+   3-broker cluster while a nemesis kills, pauses (SIGSTOP) and restarts
+   brokers at random; a checker verifies no acknowledged record is lost,
+   duplicated or reordered within a key, Jepsen-style.
+2. Network faults between brokers (drop/delay a peer's Raft RPCs) via a
+   fault-injecting transport, beyond what `kill -9` can do.
+3. Raft snapshots, so the Raft log (and restart replay) stops growing forever;
+   the dedup table then has to go into the snapshot.
+4. Leader writes to its disk in parallel with replication (Raft §10.2.1) to
+   cut per-record latency.
 
 ## Platform
 

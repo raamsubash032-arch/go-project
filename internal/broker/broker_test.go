@@ -36,7 +36,7 @@ func TestRecordCodec(t *testing.T) {
 		{[]byte("k"), nil},
 		{bytes.Repeat([]byte("k"), 300), bytes.Repeat([]byte("v"), 1000)}, // multi-byte varint
 	} {
-		r, err := decodeRecord(encodeRecord(tc.key, tc.value, ts, 0))
+		r, err := decodeRecord(encodeRecord(tc.key, tc.value, ts, RaftPos{}))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -241,13 +241,14 @@ func TestAppendRecordIdempotent(t *testing.T) {
 		t.Fatal(err)
 	}
 	ts := time.UnixMilli(1_700_000_000_000)
-	for i, idx := range []uint64{5, 6, 9} {
-		off, err := b.AppendRecord("t", 1, []byte("k"), []byte{byte(i)}, ts, idx)
+	positions := []RaftPos{{5, 0}, {6, 0}, {6, 1}, {9, 0}} // entry 6 is a batch of two
+	for i, pos := range positions {
+		off, err := b.AppendRecord("t", 1, []byte("k"), []byte{byte(i)}, ts, pos)
 		if err != nil || off != uint64(i) {
-			t.Fatalf("append idx %d: off %d, %v", idx, off, err)
+			t.Fatalf("append %v: off %d, %v", pos, off, err)
 		}
 	}
-	if _, err := b.AppendRecord("t", 1, nil, nil, ts, 9); !errors.Is(err, ErrAlreadyApplied) {
+	if _, err := b.AppendRecord("t", 1, nil, nil, ts, RaftPos{9, 0}); !errors.Is(err, ErrAlreadyApplied) {
 		t.Fatalf("re-apply: got %v, want ErrAlreadyApplied", err)
 	}
 	if err := b.ApplyCommitOffset("g", "t", 1, 3, 10); err != nil {
@@ -257,9 +258,14 @@ func TestAppendRecordIdempotent(t *testing.T) {
 
 	b = openTestBroker(t, dir, nil)
 	defer b.Close()
-	for _, idx := range []uint64{1, 5, 9} {
-		if _, err := b.AppendRecord("t", 1, nil, nil, ts, idx); !errors.Is(err, ErrAlreadyApplied) {
-			t.Fatalf("after reopen, idx %d: got %v, want ErrAlreadyApplied", idx, err)
+	// A replay after reopening: every entry is recognized, with its offset.
+	if _, err := b.AppendRecord("t", 1, nil, nil, ts, RaftPos{1, 0}); err != ErrAlreadyAppliedGone {
+		t.Fatalf("entry never stored here: got %v, want ErrAlreadyAppliedGone", err)
+	}
+	for i, pos := range positions {
+		off, err := b.AppendRecord("t", 1, nil, nil, ts, pos)
+		if err != ErrAlreadyApplied || off != uint64(i) {
+			t.Fatalf("after reopen, %v: off %d, %v; want %d, ErrAlreadyApplied", pos, off, err, i)
 		}
 	}
 	if err := b.ApplyCommitOffset("g", "t", 1, 99, 10); !errors.Is(err, ErrAlreadyApplied) {
@@ -269,11 +275,11 @@ func TestAppendRecordIdempotent(t *testing.T) {
 		t.Fatalf("committed offset = %d, want 3", got)
 	}
 	// Partition 0 is empty: any index applies there.
-	if off, err := b.AppendRecord("t", 0, nil, []byte("x"), ts, 11); err != nil || off != 0 {
+	if off, err := b.AppendRecord("t", 0, nil, []byte("x"), ts, RaftPos{11, 0}); err != nil || off != 0 {
 		t.Fatalf("append to empty partition: %d, %v", off, err)
 	}
 	r, err := b.Read("t", 1, 2)
-	if err != nil || r.RaftIndex != 9 || !r.Timestamp.Equal(ts) || string(r.Key) != "k" {
+	if err != nil || r.RaftIndex != 6 || r.RaftSub != 1 || !r.Timestamp.Equal(ts) || string(r.Key) != "k" {
 		t.Fatalf("read back: %+v, %v", r, err)
 	}
 }

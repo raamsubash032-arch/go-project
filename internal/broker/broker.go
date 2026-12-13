@@ -248,7 +248,7 @@ func (b *Broker) Produce(topic string, key, value []byte) (partition uint32, off
 		return 0, 0, err
 	}
 	partition = t.partitionFor(key)
-	offset, err = t.partitions[partition].Append(encodeRecord(key, value, time.Now(), 0))
+	offset, err = t.partitions[partition].Append(encodeRecord(key, value, time.Now(), RaftPos{}))
 	return partition, offset, b.mapErr(err)
 }
 
@@ -273,11 +273,12 @@ func (b *Broker) PickPartition(topic string, key []byte) (uint32, error) {
 }
 
 // AppendRecord appends a fully decided record (partition and timestamp
-// chosen by the leader) written by Raft entry raftIndex. Returns
-// ErrAlreadyApplied if this broker applied that entry before a restart.
+// chosen by the leader) written by Raft entry pos. If this broker applied
+// that entry before a restart, it returns the record's original offset with
+// ErrAlreadyApplied (or ErrAlreadyAppliedGone if retention deleted it).
 //
 // Must only be called from one goroutine (the cluster's apply loop).
-func (b *Broker) AppendRecord(topic string, partition uint32, key, value []byte, ts time.Time, raftIndex uint64) (uint64, error) {
+func (b *Broker) AppendRecord(topic string, partition uint32, key, value []byte, ts time.Time, pos RaftPos) (uint64, error) {
 	t, err := b.Topic(topic)
 	if err != nil {
 		return 0, err
@@ -286,15 +287,41 @@ func (b *Broker) AppendRecord(topic string, partition uint32, key, value []byte,
 	if err != nil {
 		return 0, err
 	}
-	if raftIndex != 0 && raftIndex <= t.lastRaft[partition] {
-		return 0, ErrAlreadyApplied
+	if pos.Index != 0 && !t.last[partition].Less(pos) {
+		return t.findReplayed(partition, l, pos)
 	}
-	off, err := l.Append(encodeRecord(key, value, ts, raftIndex))
+	off, err := l.Append(encodeRecord(key, value, ts, pos))
 	if err != nil {
 		return 0, b.mapErr(err)
 	}
-	t.lastRaft[partition] = raftIndex
+	t.last[partition] = pos
 	return off, nil
+}
+
+// findReplayed finds the offset of an already-applied record. Replay visits
+// entries in log order and Raft positions increase with offsets, so a cursor
+// that only moves forward finds each one: one pass over the partition for a
+// whole replay.
+func (t *Topic) findReplayed(p uint32, l *mqlog.Log, pos RaftPos) (uint64, error) {
+	c := max(t.replay[p], l.LowestOffset())
+	for ; c < l.NextOffset(); c++ {
+		raw, err := l.Read(c)
+		if err != nil {
+			return 0, err
+		}
+		r, err := decodeRecord(raw)
+		if err != nil {
+			return 0, err
+		}
+		if rp := r.raftPos(); rp == pos {
+			t.replay[p] = c + 1
+			return c, ErrAlreadyApplied
+		} else if pos.Less(rp) {
+			break // the record was deleted by retention
+		}
+	}
+	t.replay[p] = c
+	return 0, ErrAlreadyAppliedGone
 }
 
 // Read returns the record at (topic, partition, offset).

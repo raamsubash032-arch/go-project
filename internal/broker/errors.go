@@ -17,6 +17,9 @@ var (
 	// ErrAlreadyApplied: a replayed Raft entry that this broker already
 	// applied before a restart. Expected during replay, not a failure.
 	ErrAlreadyApplied = errors.New("raft entry already applied")
+	// ErrAlreadyAppliedGone: already applied, but the record has since been
+	// deleted by retention, so its offset is unknown.
+	ErrAlreadyAppliedGone = errors.New("raft entry already applied; record deleted by retention")
 
 	// Consumer groups.
 	ErrUnknownMember   = errors.New("unknown group member") // expired or never joined: rejoin

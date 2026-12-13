@@ -328,3 +328,73 @@ Raft write on every heartbeat for no durability benefit.
   replays it all.
 - Membership changes: the peer list is fixed at startup.
 
+## Week 7b
+
+### Group commit by "batch whatever queued while the last write ran"
+One batcher goroutine takes everything waiting in the produce queue (up to
+8,192 records / 1 MiB) and proposes it as one Raft entry. `Propose` blocks
+while the leader fsyncs, and that is exactly when the next batch fills, so
+there's no timer to tune: an idle system sends single records with no added
+latency, and a loaded one sends big batches. Waiting for commit happens off
+the batcher goroutine, so replicating one batch overlaps writing the next.
+Rejected: a linger timer (Kafka's `linger.ms`), which adds latency even when
+idle.
+
+### Pipelined ProduceStream
+The server reads stream messages as fast as they arrive, submits each to the
+batcher immediately (order preserved: one goroutine submits, one batcher
+proposes), and sends results back in order with up to 8,192 in flight. Before
+this, a stream waited for each record's commit before reading the next.
+
+### Records carry (Raft index, sub-index)
+With batches, many records share a Raft index, so replay dedup compares
+(index, sub) pairs. Record format v3 adds the sub-index (v1 and v2 still
+decode). During replay the broker also returns the *original offset* of each
+already-applied record, found with a forward-only cursor (one pass over the
+partition per replay), because the idempotent-producer table needs it.
+
+### Binary encoding for batches
+Batch entries are binary (length-prefixed fields); other commands stay JSON.
+JSON would base64 every value, 33% more bytes to fsync and replicate on the
+hot path.
+
+### Idempotent producer: dedup on the leader, after a barrier
+Each client has a random 64-bit producer ID and numbers its messages; retries
+reuse the number. Every node records (producer, seq) → position when it
+applies a record, keeping the last 4,096 sequences per producer. The leader
+checks that table before writing: already written → return the original
+position; still in flight → wait for the original. The check is only valid
+once the leader has applied everything committed before its term, so a new
+leader first commits a barrier entry (once per term).
+
+The dedup decision is made on the leader, not in apply, on purpose. If apply
+skipped duplicates, every replica would need an identical table forever
+(including after restarts and eviction), or the replicas would diverge. The
+leader-side check can never cause divergence: replicas apply whatever was
+committed.
+
+Known gaps: a retry that arrives after the original timed out (5 s) but
+before it is applied can still duplicate; and a producer whose retry comes
+more than 4,096 messages later isn't recognized. Kafka bounds this the same
+way (5 in-flight batches per producer).
+
+### No acks modes
+Kafka's `acks=1` returns once the leader has the record. Here offsets are
+assigned when a committed entry is *applied*, so before commit there is no
+offset to return, and a record acknowledged before commit could be lost in a
+failover, which is the property this cluster exists to provide. Group commit
+recovers the throughput instead. Kafka assigns offsets on the leader before
+replication, which is what makes `acks=1` possible there (and is also why it
+can lose acknowledged writes).
+
+### Docker Compose and client-facing addresses
+Brokers talk to each other as `n1:9092`… on the compose network, but a client
+on the host can't resolve those names. `--client-addrs` sets what goes into
+leader redirects (the published host ports), and the client ignores a hint
+it can't reach and falls back to its own list.
+
+### The demo script runs with or without Docker
+`scripts/demo-cluster.sh` has two small backends (docker compose or local
+processes) behind the same start/kill/logs functions, so the scenario and the
+checks are tested locally on every change.
+

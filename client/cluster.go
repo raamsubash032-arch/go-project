@@ -25,10 +25,11 @@ import (
 // a new leader is elected. Reads go to any broker and simply move on to the
 // next one if theirs goes away.
 //
-// Retries make produce AT-LEAST-ONCE in a cluster: if a leader crashes after
-// committing a record but before answering, the retry writes it again.
-// (Exactly-once needs idempotent producers: sequence numbers per producer,
-// deduplicated by the broker. A good later exercise.)
+// Retries don't duplicate records in a cluster: every Client is an
+// idempotent producer. It tags each message with its random producer ID and
+// a sequence number, and a retry reuses them; the leader answers a retry of
+// something already written with the original position. (A standalone
+// broker ignores the tags: see server.Standalone.)
 
 const (
 	leaderAddrKey = "mq-leader-addr" // must match internal/server.LeaderAddrKey
@@ -118,10 +119,20 @@ type retrier struct {
 	p        *pool
 	deadline time.Time
 	backoff  time.Duration
+	badHints map[string]bool // leader hints we couldn't reach (e.g. container-internal addresses)
 }
 
 func (p *pool) retrier() *retrier {
-	return &retrier{p: p, deadline: time.Now().Add(retryFor), backoff: minBackoff}
+	return &retrier{p: p, deadline: time.Now().Add(retryFor), backoff: minBackoff, badHints: map[string]bool{}}
+}
+
+func (p *pool) configured(addr string) bool {
+	for _, a := range p.addrs {
+		if a == addr {
+			return true
+		}
+	}
+	return false
 }
 
 // retry decides whether a failed call to addr should be retried, and if so
@@ -131,7 +142,10 @@ func (r *retrier) retry(ctx context.Context, addr string, err error, trailer met
 	if status.Code(err) != codes.Unavailable || ctx.Err() != nil || time.Now().After(r.deadline) {
 		return false
 	}
-	if hint := trailer.Get(leaderAddrKey); len(hint) > 0 && hint[0] != "" && hint[0] != addr {
+	if len(trailer.Get(leaderAddrKey)) == 0 && !r.p.configured(addr) {
+		r.badHints[addr] = true // a hint we followed, and couldn't reach
+	}
+	if hint := trailer.Get(leaderAddrKey); len(hint) > 0 && hint[0] != "" && hint[0] != addr && !r.badHints[hint[0]] {
 		r.p.set(&r.p.leader, hint[0])
 		if r.backoff == minBackoff {
 			r.backoff *= 2

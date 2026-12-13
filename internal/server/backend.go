@@ -17,7 +17,10 @@ import (
 type Backend interface {
 	CreateTopic(ctx context.Context, name string, partitions uint32) (broker.TopicInfo, error)
 	Topics() []broker.TopicInfo
-	Produce(ctx context.Context, topic string, key, value []byte) (partition uint32, offset uint64, err error)
+	// ProduceAsync submits a record and returns a function that waits for
+	// its result. Records submitted one after another (not concurrently)
+	// keep that order: ProduceStream relies on it to pipeline a stream.
+	ProduceAsync(ctx context.Context, req ProduceReq) (wait func() (partition uint32, offset uint64, err error))
 	Read(topic string, partition uint32, offset uint64) (broker.Record, error)
 	WaitFor(ctx context.Context, topic string, partition uint32, offset uint64) error
 
@@ -27,6 +30,14 @@ type Backend interface {
 	CommitOffset(ctx context.Context, group, memberID string, generation uint64, partition uint32, offset uint64) error
 	FetchOffsets(ctx context.Context, group, topic string) (map[uint32]uint64, error)
 	HeartbeatInterval() time.Duration
+}
+
+// ProduceReq is one record to produce.
+type ProduceReq struct {
+	Topic      string
+	Key, Value []byte
+	ProducerID uint64 // idempotent producer (cluster mode); 0 = none
+	Sequence   uint64
 }
 
 // LeaderRedirect is implemented by errors that mean "this node can't do
@@ -58,8 +69,12 @@ func (s standalone) CreateTopic(_ context.Context, name string, partitions uint3
 
 func (s standalone) Topics() []broker.TopicInfo { return s.b.Topics() }
 
-func (s standalone) Produce(_ context.Context, topic string, key, value []byte) (uint32, uint64, error) {
-	return s.b.Produce(topic, key, value)
+// ProduceAsync writes synchronously: a local append takes microseconds.
+// A standalone broker ignores producer IDs: with a single node, a retry only
+// happens if the broker itself restarts, and then it may duplicate.
+func (s standalone) ProduceAsync(_ context.Context, req ProduceReq) func() (uint32, uint64, error) {
+	p, off, err := s.b.Produce(req.Topic, req.Key, req.Value)
+	return func() (uint32, uint64, error) { return p, off, err }
 }
 
 func (s standalone) Read(topic string, partition uint32, offset uint64) (broker.Record, error) {

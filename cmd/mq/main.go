@@ -100,6 +100,7 @@ func serve(ctx context.Context, args []string) error {
 	id := fs.String("id", "", "cluster mode: this broker's ID (a key of --peers)")
 	peers := fs.String("peers", "", "cluster mode: every broker as id=host:port, comma-separated, this one included")
 	election := fs.Duration("election-timeout", 300*time.Millisecond, "cluster mode: minimum Raft election timeout")
+	clientAddrs := fs.String("client-addrs", "", "cluster mode: id=host:port per broker as clients should reach it, if not the --peers address (e.g. published Docker ports)")
 	fs.Parse(args)
 
 	cfg := broker.Config{
@@ -137,8 +138,14 @@ func serve(ctx context.Context, args []string) error {
 		if err != nil {
 			return err
 		}
+		var clientMap map[string]string
+		if *clientAddrs != "" {
+			if clientMap, err = parsePeers(*clientAddrs); err != nil {
+				return err
+			}
+		}
 		n, err := cluster.Open(cluster.Config{
-			ID: *id, Peers: peerMap, Dir: *dir, Broker: cfg,
+			ID: *id, Peers: peerMap, ClientAddrs: clientMap, Dir: *dir, Broker: cfg,
 			ElectionTimeoutMin: *election,
 		})
 		if err != nil {
@@ -187,7 +194,7 @@ func parsePeers(s string) (map[string]string, error) {
 	for kv := range strings.SplitSeq(s, ",") {
 		id, addr, ok := strings.Cut(strings.TrimSpace(kv), "=")
 		if !ok || id == "" || addr == "" {
-			return nil, fmt.Errorf("bad --peers entry %q: want id=host:port", kv)
+			return nil, fmt.Errorf("bad entry %q: want id=host:port", kv)
 		}
 		out[id] = addr
 	}

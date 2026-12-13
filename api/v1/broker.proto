@@ -72,6 +72,12 @@ message ProduceRequest {
   string topic = 1;
   bytes key = 2; // optional; empty = round-robin across partitions
   bytes value = 3;
+  // Idempotent producer (cluster mode): a client-chosen random ID and a
+  // per-producer sequence number, unique per message and reused when the
+  // message is retried. The leader writes each (producer_id, sequence) once
+  // and answers retries with the original position. 0 = not idempotent.
+  uint64 producer_id = 4;
+  uint64 sequence = 5;
 }
 message ProduceResponse {
   uint32 partition = 1;

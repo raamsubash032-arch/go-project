@@ -16,9 +16,12 @@ type Topic struct {
 	partitions []*mqlog.Log
 	rr         atomic.Uint32 // round-robin counter for records without a key
 
-	// lastRaft[p]: Raft index of the last record in partition p (cluster mode).
-	// Only touched by the cluster's single apply goroutine and at open time.
-	lastRaft []uint64
+	// Cluster mode; only touched by the single apply goroutine and at open.
+	// last[p]: Raft position of the last record in partition p.
+	// replay[p]: where the search for already-applied records resumes during
+	// a replay (see Broker.AppendRecord).
+	last   []RaftPos
+	replay []uint64
 }
 
 // NumPartitions returns how many partitions the topic has.
@@ -54,8 +57,10 @@ func (t *Topic) partitionFor(key []byte) uint32 {
 // loadLastRaftIndexes reads the last record of each partition to learn the
 // Raft index it was written by, so replay after a restart skips it.
 func (t *Topic) loadLastRaftIndexes() error {
-	t.lastRaft = make([]uint64, len(t.partitions))
+	t.last = make([]RaftPos, len(t.partitions))
+	t.replay = make([]uint64, len(t.partitions))
 	for p, l := range t.partitions {
+		t.replay[p] = l.LowestOffset()
 		next := l.NextOffset()
 		if next == 0 || next <= l.LowestOffset() {
 			continue // empty partition
@@ -68,7 +73,7 @@ func (t *Topic) loadLastRaftIndexes() error {
 		if err != nil {
 			return err
 		}
-		t.lastRaft[p] = r.RaftIndex
+		t.last[p] = r.raftPos()
 	}
 	return nil
 }

@@ -1,0 +1,41 @@
+# A 3-broker mq cluster.
+#
+#   docker compose up -d --build
+#   mq produce --addr localhost:9101,localhost:9102,localhost:9103 --topic t hello
+#   scripts/demo-cluster.sh          # kill the leader under load, verify nothing lost or duplicated
+#
+# Brokers reach each other as n1:9092..n3:9092 on the compose network; clients
+# on the host use the published ports, which --client-addrs puts in leader
+# redirects.
+x-broker: &broker
+  build: .
+  image: mq:latest
+  restart: "no"
+
+services:
+  n1:
+    <<: *broker
+    command: ["serve", "--id", "n1", "--addr", ":9092", "--dir", "/data",
+              "--peers", "n1=n1:9092,n2=n2:9092,n3=n3:9092",
+              "--client-addrs", "n1=localhost:9101,n2=localhost:9102,n3=localhost:9103"]
+    ports: ["9101:9092"]
+    volumes: ["n1-data:/data"]
+  n2:
+    <<: *broker
+    command: ["serve", "--id", "n2", "--addr", ":9092", "--dir", "/data",
+              "--peers", "n1=n1:9092,n2=n2:9092,n3=n3:9092",
+              "--client-addrs", "n1=localhost:9101,n2=localhost:9102,n3=localhost:9103"]
+    ports: ["9102:9092"]
+    volumes: ["n2-data:/data"]
+  n3:
+    <<: *broker
+    command: ["serve", "--id", "n3", "--addr", ":9092", "--dir", "/data",
+              "--peers", "n1=n1:9092,n2=n2:9092,n3=n3:9092",
+              "--client-addrs", "n1=localhost:9101,n2=localhost:9102,n3=localhost:9103"]
+    ports: ["9103:9092"]
+    volumes: ["n3-data:/data"]
+
+volumes:
+  n1-data:
+  n2-data:
+  n3-data:

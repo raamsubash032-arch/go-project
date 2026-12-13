@@ -33,6 +33,15 @@ stress-cluster:  ## run the cluster suite 80 times (4 x 20, race detector) (~5 m
 	@if grep -l -E "FAIL|DATA RACE|panic" bin/cstress-*.log; then echo "stress-cluster: FAILURES (see logs above)"; exit 1; \
 	else echo "stress-cluster: 4 x 20 runs passed"; fi
 
+docker-up:       ## start a 3-broker cluster in Docker (ports 9101-9103)
+	docker compose up -d --build
+
+docker-down:     ## stop the Docker cluster and delete its data
+	docker compose down -v
+
+demo:            ## kill the leader under load and verify nothing lost or duplicated (MODE=local: no Docker)
+	scripts/demo-cluster.sh
+
 bench:           ## run benchmarks with memory stats
 	go test -run=^$$ -bench=. -benchmem ./...
 

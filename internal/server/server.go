@@ -70,30 +70,60 @@ func topicInfo(info broker.TopicInfo) *mqv1.TopicInfo {
 // --- produce ---
 
 func (s *Server) Produce(ctx context.Context, req *mqv1.ProduceRequest) (*mqv1.ProduceResponse, error) {
-	p, off, err := s.b.Produce(ctx, req.GetTopic(), req.GetKey(), req.GetValue())
+	p, off, err := s.b.ProduceAsync(ctx, produceReq(req))()
 	if err != nil {
 		return nil, toStatus(ctx, err)
 	}
 	return &mqv1.ProduceResponse{Partition: p, Offset: off}, nil
 }
 
+func produceReq(r *mqv1.ProduceRequest) ProduceReq {
+	return ProduceReq{
+		Topic: r.GetTopic(), Key: r.GetKey(), Value: r.GetValue(),
+		ProducerID: r.GetProducerId(), Sequence: r.GetSequence(),
+	}
+}
+
+// maxInFlight bounds how many records of one stream await their result.
+const maxInFlight = 8192
+
+// ProduceStream is pipelined: a reader goroutine submits each record as it
+// arrives, while this goroutine sends results back in order. In a cluster,
+// the records submitted while one Raft entry commits form the next entry
+// (group commit), so a stream costs a few fsyncs, not one per record.
 func (s *Server) ProduceStream(stream grpc.BidiStreamingServer[mqv1.ProduceRequest, mqv1.ProduceResponse]) error {
-	for {
-		req, err := stream.Recv()
-		if errors.Is(err, io.EOF) {
-			return nil
+	ctx := stream.Context()
+	pending := make(chan func() (uint32, uint64, error), maxInFlight)
+	done := make(chan struct{}) // closed when this goroutine stops sending
+	defer close(done)
+	var readErr error // written before pending is closed
+	go func() {
+		defer close(pending)
+		for {
+			req, err := stream.Recv()
+			if err != nil {
+				if !errors.Is(err, io.EOF) {
+					readErr = err
+				}
+				return
+			}
+			select {
+			case pending <- s.b.ProduceAsync(ctx, produceReq(req)):
+			case <-done:
+				return
+			}
 		}
+	}()
+	for wait := range pending {
+		p, off, err := wait()
 		if err != nil {
-			return err
-		}
-		p, off, err := s.b.Produce(stream.Context(), req.GetTopic(), req.GetKey(), req.GetValue())
-		if err != nil {
-			return toStatus(stream.Context(), err)
+			return toStatus(ctx, err)
 		}
 		if err := stream.Send(&mqv1.ProduceResponse{Partition: p, Offset: off}); err != nil {
 			return err
 		}
 	}
+	return readErr
 }
 
 // --- consume ---

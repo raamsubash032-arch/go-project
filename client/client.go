@@ -14,8 +14,11 @@ package client
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/binary"
 	"errors"
 	"io"
+	"sync/atomic"
 	"time"
 
 	"google.golang.org/grpc"
@@ -74,6 +77,10 @@ type PartitionInfo struct {
 // Client talks to one mq broker, or to a cluster (see cluster.go).
 type Client struct {
 	pool *pool
+
+	// Idempotent producer: a random ID per Client, a sequence per message.
+	producerID uint64
+	seq        atomic.Uint64
 }
 
 // New connects to a broker, or to a cluster given a comma-separated list of
@@ -87,7 +94,9 @@ func New(addrs string, opts ...grpc.DialOption) (*Client, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Client{pool: p}, nil
+	var id [8]byte
+	rand.Read(id[:])
+	return &Client{pool: p, producerID: binary.BigEndian.Uint64(id[:]) | 1}, nil // never 0
 }
 
 // Close closes the connections.
@@ -140,7 +149,8 @@ func topicInfo(t *mqv1.TopicInfo) TopicInfo {
 // partition (so they stay in order); a nil key spreads records round-robin.
 // In a cluster, it returns once a majority of brokers have the record.
 func (c *Client) Produce(ctx context.Context, topic string, key, value []byte) (Position, error) {
-	req := &mqv1.ProduceRequest{Topic: topic, Key: key, Value: value}
+	req := &mqv1.ProduceRequest{Topic: topic, Key: key, Value: value,
+		ProducerId: c.producerID, Sequence: c.seq.Add(1)} // retries reuse the sequence
 	resp, err := leaderCall(ctx, c, func(api mqv1.BrokerClient, o ...grpc.CallOption) (*mqv1.ProduceResponse, error) {
 		return api.Produce(ctx, req, o...)
 	})
@@ -153,13 +163,19 @@ func (c *Client) Produce(ctx context.Context, topic string, key, value []byte) (
 // ProduceBatch sends many messages over one stream and returns their
 // positions in order. Much faster than Produce in a loop: no round trip per message.
 // In a cluster, if the leader changes mid-batch, the unacknowledged rest of
-// the batch is resent to the new leader.
+// the batch is resent to the new leader, with the same sequence numbers, so
+// records that were written but not acknowledged are not written twice.
 func (c *Client) ProduceBatch(ctx context.Context, topic string, msgs []Message) ([]Position, error) {
+	reqs := make([]*mqv1.ProduceRequest, len(msgs))
+	for i, m := range msgs {
+		reqs[i] = &mqv1.ProduceRequest{Topic: topic, Key: m.Key, Value: m.Value,
+			ProducerId: c.producerID, Sequence: c.seq.Add(1)}
+	}
 	out := make([]Position, 0, len(msgs))
 	r := c.pool.retrier()
 	for {
 		addr := c.pool.get(&c.pool.leader)
-		done, trailer, err := c.produceStream(ctx, addr, topic, msgs[len(out):])
+		done, trailer, err := c.produceStream(ctx, addr, reqs[len(out):])
 		out = append(out, done...)
 		if err == nil {
 			return out, nil
@@ -176,7 +192,7 @@ func (c *Client) ProduceBatch(ctx context.Context, topic string, msgs []Message)
 
 // produceStream sends msgs to one broker and returns the positions it
 // acknowledged before any error, plus the stream's trailer.
-func (c *Client) produceStream(ctx context.Context, addr, topic string, msgs []Message) ([]Position, metadata.MD, error) {
+func (c *Client) produceStream(ctx context.Context, addr string, msgs []*mqv1.ProduceRequest) ([]Position, metadata.MD, error) {
 	api, err := c.pool.api(addr)
 	if err != nil {
 		return nil, nil, err
@@ -193,7 +209,7 @@ func (c *Client) produceStream(ctx context.Context, addr, topic string, msgs []M
 	sendErr := make(chan error, 1)
 	go func() {
 		for _, m := range msgs {
-			if err := stream.Send(&mqv1.ProduceRequest{Topic: topic, Key: m.Key, Value: m.Value}); err != nil {
+			if err := stream.Send(m); err != nil {
 				sendErr <- err
 				return
 			}

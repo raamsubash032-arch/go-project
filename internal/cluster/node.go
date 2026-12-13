@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"google.golang.org/grpc"
@@ -23,7 +24,11 @@ import (
 type Config struct {
 	ID    string            // this node's ID, a key of Peers
 	Peers map[string]string // every node's ID -> gRPC address, this one included
-	Dir   string            // broker data goes in Dir/broker, Raft state in Dir/raft
+	// ClientAddrs optionally overrides the address sent to clients in
+	// leader redirects, per node ID: e.g. a published port on the host when
+	// the brokers talk to each other over a container network.
+	ClientAddrs map[string]string
+	Dir         string // broker data goes in Dir/broker, Raft state in Dir/raft
 
 	// Broker configures the local broker. Dir is ignored (see above).
 	Broker broker.Config
@@ -92,6 +97,19 @@ type Node struct {
 	waiters map[uint64]*waiter
 	closed  bool
 
+	// Group commit (produce.go): produce requests queue here and a batcher
+	// turns everything queued into one Raft entry.
+	produceCh   chan *pendingRecord
+	batcherDone chan struct{}
+
+	// Idempotent producers (produce.go).
+	dedupMu   sync.Mutex
+	producers map[uint64]*producerSeqs       // applied (producer, seq) -> position
+	inflight  map[producerSeq]*pendingRecord // submitted, not yet finished
+	readyMu   sync.Mutex
+	readyTerm atomic.Uint64 // term whose barrier this leader has applied
+
+	stop      chan struct{} // closed by Close
 	applyDone chan struct{}
 	closeOnce sync.Once
 }
@@ -107,6 +125,8 @@ type result struct {
 	partition uint32
 	offset    uint64
 	topic     broker.TopicInfo
+	batch     []result // opBatch: one result per record
+	term      uint64   // term of the applied entry
 	err       error
 }
 
@@ -172,6 +192,9 @@ func Open(cfg Config) (*Node, error) {
 		ElectionTimeoutMin: cfg.ElectionTimeoutMin,
 		ElectionTimeoutMax: cfg.ElectionTimeoutMax,
 		HeartbeatInterval:  cfg.HeartbeatInterval,
+		// Entries are batches of up to maxBatchBytes; keep one
+		// AppendEntries message well under the gRPC limit.
+		MaxEntriesPerAppend: maxRaftMsg / maxBatchBytes / 2,
 	})
 	if err != nil {
 		storage.Close()
@@ -188,9 +211,16 @@ func Open(cfg Config) (*Node, error) {
 		raft:      rn,
 		waiters:   make(map[uint64]*waiter),
 		applyDone: make(chan struct{}),
+
+		produceCh:   make(chan *pendingRecord, maxQueued),
+		batcherDone: make(chan struct{}),
+		producers:   make(map[uint64]*producerSeqs),
+		inflight:    make(map[producerSeq]*pendingRecord),
+		stop:        make(chan struct{}),
 	}
 	rn.Start()
 	go n.applyLoop()
+	go n.batcher()
 	return n, nil
 }
 
@@ -209,7 +239,9 @@ func ServerOptions() []grpc.ServerOption {
 func (n *Node) Close() error {
 	var err error
 	n.closeOnce.Do(func() {
-		n.raft.Stop() // closes the Apply channel, which ends applyLoop
+		close(n.stop)
+		<-n.batcherDone // fails whatever is still queued
+		n.raft.Stop()   // closes the Apply channel, which ends applyLoop
 		<-n.applyDone
 		n.mu.Lock()
 		n.closed = true
@@ -252,6 +284,7 @@ func (n *Node) applyLoop() {
 				// A new leader overwrote our entry with its own.
 				res = result{err: ErrLeadershipLost}
 			}
+			res.term = msg.Term
 			w.ch <- res
 		}
 		// No-op entries (one per new leader) aren't delivered on Apply. If
@@ -285,16 +318,18 @@ func (n *Node) apply(msg raft.ApplyMsg) result {
 			res.topic = t.Info()
 		}
 		// On replay the topic exists already: ErrTopicExists, nobody waits.
-	case opProduce:
+	case opProduce: // week 7a entries (one record each); still replayed
 		res.partition = cmd.Partition
 		res.offset, res.err = n.b.AppendRecord(cmd.Topic, cmd.Partition, cmd.Key, cmd.Value,
-			time.UnixMilli(cmd.TimestampMs), msg.Index)
+			time.UnixMilli(cmd.TimestampMs), broker.RaftPos{Index: msg.Index})
+	case opBatch:
+		res.batch = n.applyBatch(msg.Index, cmd.Batch)
 	case opCommit:
 		res.err = n.b.ApplyCommitOffset(cmd.Group, cmd.Topic, cmd.Partition, cmd.Offset, msg.Index)
 	default:
 		res.err = fmt.Errorf("unknown command %q", cmd.Op)
 	}
-	if errors.Is(res.err, broker.ErrAlreadyApplied) {
+	if errors.Is(res.err, broker.ErrAlreadyApplied) || errors.Is(res.err, broker.ErrAlreadyAppliedGone) {
 		return result{} // replay after restart; nobody waits for it
 	}
 	if res.err != nil && cmd.Op != opCreateTopic {
@@ -313,21 +348,32 @@ func (n *Node) apply(msg raft.ApplyMsg) result {
 func (n *Node) propose(ctx context.Context, cmd command) (result, error) {
 	ctx, cancel := context.WithTimeout(ctx, n.cfg.CommitTimeout)
 	defer cancel()
-
-	n.mu.Lock()
-	if n.closed {
-		n.mu.Unlock()
-		return result{}, broker.ErrClosed
-	}
-	idx, term, err := n.raft.Propose(ctx, cmd.encode())
+	idx, w, err := n.submit(ctx, cmd.encode())
 	if err != nil {
-		n.mu.Unlock()
-		return result{}, n.mapRaftErr(err)
+		return result{}, err
+	}
+	return n.wait(ctx, idx, w)
+}
+
+// submit appends data to the Raft log (on the leader) and registers a
+// waiter for its index.
+func (n *Node) submit(ctx context.Context, data []byte) (uint64, *waiter, error) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if n.closed {
+		return 0, nil, broker.ErrClosed
+	}
+	idx, term, err := n.raft.Propose(ctx, data)
+	if err != nil {
+		return 0, nil, n.mapRaftErr(err)
 	}
 	w := &waiter{term: term, ch: make(chan result, 1)}
 	n.waiters[idx] = w
-	n.mu.Unlock()
+	return idx, w, nil
+}
 
+// wait waits for a submitted entry to be applied here.
+func (n *Node) wait(ctx context.Context, idx uint64, w *waiter) (result, error) {
 	select {
 	case res := <-w.ch:
 		return res, res.err
@@ -354,7 +400,11 @@ func (n *Node) mapRaftErr(err error) error {
 }
 
 func (n *Node) notLeader(leaderID string) error {
-	return &NotLeaderError{LeaderID: leaderID, Addr: n.cfg.Peers[leaderID]}
+	addr, ok := n.cfg.ClientAddrs[leaderID]
+	if !ok {
+		addr = n.cfg.Peers[leaderID]
+	}
+	return &NotLeaderError{LeaderID: leaderID, Addr: addr}
 }
 
 // requireLeader fails with a redirect unless this node is the leader.
@@ -366,15 +416,34 @@ func (n *Node) requireLeader() error {
 	return nil
 }
 
-// topic returns a topic on the leader. A newly elected leader may not have
-// applied every committed entry yet, so before reporting "unknown topic" it
-// waits for a barrier entry: once that's applied, so is everything before it.
-func (n *Node) topic(ctx context.Context, name string) (*broker.Topic, error) {
-	t, err := n.b.Topic(name)
-	if !errors.Is(err, broker.ErrUnknownTopic) {
-		return t, err
+// ensureReady makes sure this leader has applied every entry committed
+// before its term. A newly elected leader may lag its own commit index (and
+// entries from earlier terms only commit once one from its own term does),
+// so it proposes a barrier and waits for it: once that's applied, so is
+// everything before it. Done once per term: concurrent callers wait for
+// the one barrier instead of each proposing their own (a herd of barriers,
+// each holding n.mu through an fsync, was a measured bottleneck).
+func (n *Node) ensureReady(ctx context.Context) error {
+	if n.readyTerm.Load() == n.raft.State().Term {
+		return nil
 	}
-	if _, err := n.propose(ctx, command{Op: opBarrier}); err != nil {
+	n.readyMu.Lock()
+	defer n.readyMu.Unlock()
+	if n.readyTerm.Load() == n.raft.State().Term {
+		return nil // another caller just did it
+	}
+	res, err := n.propose(ctx, command{Op: opBarrier})
+	if err != nil {
+		return err
+	}
+	n.readyTerm.Store(res.term)
+	return nil
+}
+
+// topic returns a topic on the leader, after making sure the leader has
+// applied every earlier topic creation.
+func (n *Node) topic(ctx context.Context, name string) (*broker.Topic, error) {
+	if err := n.ensureReady(ctx); err != nil {
 		return nil, err
 	}
 	return n.b.Topic(name)
@@ -390,37 +459,6 @@ func (n *Node) CreateTopic(ctx context.Context, name string, partitions uint32) 
 }
 
 func (n *Node) Topics() []broker.TopicInfo { return n.b.Topics() }
-
-func (n *Node) Produce(ctx context.Context, topicName string, key, value []byte) (uint32, uint64, error) {
-	if err := n.requireLeader(); err != nil {
-		return 0, 0, err
-	}
-	t, err := n.topic(ctx, topicName)
-	if errors.Is(err, broker.ErrUnknownTopic) {
-		auto, partitions := n.b.AutoCreate()
-		if !auto {
-			return 0, 0, err
-		}
-		_, err = n.CreateTopic(ctx, topicName, partitions)
-		if err != nil && !errors.Is(err, broker.ErrTopicExists) { // a concurrent producer won: fine
-			return 0, 0, err
-		}
-		t, err = n.b.Topic(topicName)
-	}
-	if err != nil {
-		return 0, 0, err
-	}
-	// Decided here, once, by the leader: replicas just follow.
-	partition, err := n.b.PickPartition(t.Name, key)
-	if err != nil {
-		return 0, 0, err
-	}
-	res, err := n.propose(ctx, command{
-		Op: opProduce, Topic: t.Name, Partition: partition,
-		Key: key, Value: value, TimestampMs: time.Now().UnixMilli(),
-	})
-	return res.partition, res.offset, err
-}
 
 func (n *Node) Read(topic string, partition uint32, offset uint64) (broker.Record, error) {
 	return n.b.Read(topic, partition, offset)

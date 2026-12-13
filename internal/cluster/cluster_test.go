@@ -412,8 +412,11 @@ func TestLeaderFailover(t *testing.T) {
 			}
 		}
 	}
-	// Retries can duplicate a write (at-least-once), never lose one.
-	t.Logf("%d acknowledged, %d stored", len(acked), countRecords(partitionRecords(t, c.running()[0], "events")))
+	// Idempotent producer: retries across the failover must not duplicate.
+	stored := countRecords(partitionRecords(t, c.running()[0], "events"))
+	if stored != len(acked) {
+		t.Fatalf("%d acknowledged but %d stored: retries duplicated records", len(acked), stored)
+	}
 }
 
 // TestRestartAll restarts every node: Raft replays its whole log, and the
@@ -423,12 +426,20 @@ func TestRestartAll(t *testing.T) {
 	c.leader()
 	cl := c.client()
 	ctx := context.Background()
-	for i := range 30 {
+	for i := range 10 {
 		if _, err := cl.Produce(ctx, "replay", nil, fmt.Appendf(nil, "r%d", i)); err != nil {
 			t.Fatal(err)
 		}
 	}
-	c.identical("replay", 30)
+	batch := make([]client.Message, 20) // multi-record Raft entries
+	for i := range batch {
+		batch[i] = client.Message{Value: fmt.Appendf(nil, "b%d", i)}
+	}
+	if _, err := cl.ProduceBatch(ctx, "replay", batch); err != nil {
+		t.Fatal(err)
+	}
+	orig := rawProduce(t, c, "replay", 42, 1)
+	c.identical("replay", 31)
 	before := partitionRecords(t, c.running()[0], "replay")
 
 	for _, id := range c.ids {
@@ -442,10 +453,14 @@ func TestRestartAll(t *testing.T) {
 	if _, err := cl.Produce(ctx, "replay", nil, []byte("after")); err != nil {
 		t.Fatal(err)
 	}
-	c.identical("replay", 31)
+	// The dedup table was rebuilt by the replay: a late retry is recognized.
+	if again := rawProduce(t, c, "replay", 42, 1); again != orig {
+		t.Fatalf("retry after restart stored at %v, original at %v", again, orig)
+	}
+	c.identical("replay", 32)
 	after := partitionRecords(t, c.running()[0], "replay")
-	if got := countRecords(after); got != 31 {
-		t.Fatalf("after restart: %d records, want 31 (replay duplicated entries)", got)
+	if got := countRecords(after); got != 32 {
+		t.Fatalf("after restart: %d records, want 32 (replay or retry duplicated entries)", got)
 	}
 	for p := range before {
 		if !sameRecords([][]broker.Record{before[p]}, [][]broker.Record{after[p][:len(before[p])]}) {
@@ -513,10 +528,10 @@ func TestGroupFailover(t *testing.T) {
 // BenchmarkClusterProduce: replicated, durable writes (majority fsynced to
 // the Raft log) from 1 and 16 concurrent producers.
 func BenchmarkClusterProduce(b *testing.B) {
-	for _, producers := range []int{1, 16} {
+	for _, producers := range []int{1, 16, 256} {
 		b.Run(fmt.Sprintf("producers=%d", producers), func(b *testing.B) {
 			c := newCluster(b, 3)
-			c.leader()
+			leader := c.leader()
 			cl := c.client()
 			ctx := context.Background()
 			if _, err := cl.CreateTopic(ctx, "bench", 3); err != nil {
@@ -526,6 +541,7 @@ func BenchmarkClusterProduce(b *testing.B) {
 			b.SetBytes(int64(len(value)))
 			var next atomic.Int64
 			var wg sync.WaitGroup
+			entries := leader.RaftState().LastLogIndex
 			b.ResetTimer()
 			for range producers {
 				wg.Go(func() {
@@ -539,6 +555,129 @@ func BenchmarkClusterProduce(b *testing.B) {
 			}
 			wg.Wait()
 			b.ReportMetric(float64(b.N)/b.Elapsed().Seconds(), "msgs/s")
+			b.ReportMetric(float64(b.N)/float64(leader.RaftState().LastLogIndex-entries), "msgs/entry")
 		})
 	}
+}
+
+// rawProduce sends one produce with an explicit producer ID and sequence, the
+// way a client retry would, to the current leader (bypassing the client's
+// own redirect logic). If leadership moves meanwhile, it resends the same
+// (producer, sequence) to the new leader: itself an idempotent retry.
+func rawProduce(t testing.TB, c *testCluster, topic string, producer, seq uint64) client.Position {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		addr := c.peers[c.leader().ID()]
+		conn, err := grpc.NewClient(addr, grpc.WithTransportCredentials(insecure.NewCredentials()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp, err := mqv1.NewBrokerClient(conn).Produce(context.Background(), &mqv1.ProduceRequest{
+			Topic: topic, Value: fmt.Appendf(nil, "p%d-s%d", producer, seq), ProducerId: producer, Sequence: seq,
+		})
+		conn.Close()
+		if err == nil {
+			return client.Position{Partition: resp.GetPartition(), Offset: resp.GetOffset()}
+		}
+		if status.Code(err) != codes.Unavailable || time.Now().After(deadline) {
+			t.Fatalf("produce to %s: %v", addr, err)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
+// TestIdempotentProducer: a retried (producer, sequence) is written once,
+// including when the retry reaches a new leader after a failover.
+func TestIdempotentProducer(t *testing.T) {
+	c := newCluster(t, 3)
+	leader := c.leader()
+	first := rawProduce(t, c, "idem", 7, 1)
+	if again := rawProduce(t, c, "idem", 7, 1); again != first {
+		t.Fatalf("retry on the same leader: %v, original %v", again, first)
+	}
+	second := rawProduce(t, c, "idem", 7, 2) // new sequence: a new record
+	if second == first {
+		t.Fatal("a new sequence was treated as a duplicate")
+	}
+	other := rawProduce(t, c, "idem", 8, 1) // another producer, same seq
+	if other == first {
+		t.Fatal("producers' sequences collided")
+	}
+	c.identical("idem", 3)
+
+	c.stop(leader.ID())
+	newLeader := c.leader()
+	if again := rawProduce(t, c, "idem", 7, 2); again != second {
+		t.Fatalf("retry on the new leader: %v, original %v", again, second)
+	}
+	c.identical("idem", 3)
+	if got := countRecords(partitionRecords(t, newLeader, "idem")); got != 3 {
+		t.Fatalf("%d records, want 3", got)
+	}
+}
+
+// TestGroupCommit: concurrent producers share Raft entries.
+func TestGroupCommit(t *testing.T) {
+	c := newCluster(t, 3)
+	leader := c.leader()
+	cl := c.client()
+	ctx := context.Background()
+	if _, err := cl.CreateTopic(ctx, "gc", 3); err != nil {
+		t.Fatal(err)
+	}
+	before := leader.RaftState().LastLogIndex
+
+	const producers, each = 64, 20
+	var wg sync.WaitGroup
+	for p := range producers {
+		wg.Go(func() {
+			for i := range each {
+				if _, err := cl.Produce(ctx, "gc", nil, fmt.Appendf(nil, "%d-%d", p, i)); err != nil {
+					t.Error(err)
+					return
+				}
+			}
+		})
+	}
+	msgs := make([]client.Message, 2000)
+	for i := range msgs {
+		msgs[i] = client.Message{Value: fmt.Appendf(nil, "s%d", i)}
+	}
+	wg.Go(func() {
+		if _, err := cl.ProduceBatch(ctx, "gc", msgs); err != nil {
+			t.Error(err)
+		}
+	})
+	wg.Wait()
+	total := producers*each + len(msgs)
+	c.identical("gc", total)
+	entries := leader.RaftState().LastLogIndex - before
+	t.Logf("%d records in %d Raft entries (%.0f per entry)", total, entries, float64(total)/float64(entries))
+	if entries*5 > uint64(total) {
+		t.Fatalf("%d records took %d Raft entries: not batching", total, entries)
+	}
+}
+
+// BenchmarkClusterProduceStream: one ProduceBatch stream of 10,000 records.
+func BenchmarkClusterProduceStream(b *testing.B) {
+	c := newCluster(b, 3)
+	c.leader()
+	cl := c.client()
+	ctx := context.Background()
+	if _, err := cl.CreateTopic(ctx, "bench", 3); err != nil {
+		b.Fatal(err)
+	}
+	msgs := make([]client.Message, 10_000)
+	for i := range msgs {
+		msgs[i] = client.Message{Value: make([]byte, 100)}
+	}
+	b.SetBytes(100 * int64(len(msgs)))
+	b.ResetTimer()
+	for b.Loop() {
+		if _, err := cl.ProduceBatch(ctx, "bench", msgs); err != nil {
+			b.Fatal(err)
+		}
+	}
+	b.ReportMetric(float64(b.N*len(msgs))/b.Elapsed().Seconds(), "msgs/s")
 }

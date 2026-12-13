@@ -7,3 +7,4 @@ coverage.html
 .DS_Store
 # local server data from `make run`
 /data/
+*.test
