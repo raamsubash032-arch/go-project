@@ -149,6 +149,10 @@ func (b *Broker) openTopic(name string, partitions uint32) (*Topic, error) {
 		}
 		t.partitions = append(t.partitions, l)
 	}
+	if err := t.loadLastRaftIndexes(); err != nil {
+		t.close()
+		return nil, err
+	}
 	return t, nil
 }
 
@@ -244,8 +248,53 @@ func (b *Broker) Produce(topic string, key, value []byte) (partition uint32, off
 		return 0, 0, err
 	}
 	partition = t.partitionFor(key)
-	offset, err = t.partitions[partition].Append(encodeRecord(key, value, time.Now()))
+	offset, err = t.partitions[partition].Append(encodeRecord(key, value, time.Now(), 0))
 	return partition, offset, b.mapErr(err)
+}
+
+// --- cluster mode: the Raft leader decides, every broker applies ---
+
+// AutoCreate reports whether producing to an unknown topic creates it, and
+// with how many partitions.
+func (b *Broker) AutoCreate() (bool, uint32) {
+	return b.cfg.AutoCreateTopics, b.cfg.DefaultPartitions
+}
+
+// PickPartition chooses the partition for a record, exactly as Produce does.
+// In cluster mode the leader calls it BEFORE proposing, so that every broker
+// applies the record to the same partition (round-robin state lives only on
+// the leader).
+func (b *Broker) PickPartition(topic string, key []byte) (uint32, error) {
+	t, err := b.Topic(topic)
+	if err != nil {
+		return 0, err
+	}
+	return t.partitionFor(key), nil
+}
+
+// AppendRecord appends a fully decided record (partition and timestamp
+// chosen by the leader) written by Raft entry raftIndex. Returns
+// ErrAlreadyApplied if this broker applied that entry before a restart.
+//
+// Must only be called from one goroutine (the cluster's apply loop).
+func (b *Broker) AppendRecord(topic string, partition uint32, key, value []byte, ts time.Time, raftIndex uint64) (uint64, error) {
+	t, err := b.Topic(topic)
+	if err != nil {
+		return 0, err
+	}
+	l, err := t.Partition(partition)
+	if err != nil {
+		return 0, err
+	}
+	if raftIndex != 0 && raftIndex <= t.lastRaft[partition] {
+		return 0, ErrAlreadyApplied
+	}
+	off, err := l.Append(encodeRecord(key, value, ts, raftIndex))
+	if err != nil {
+		return 0, b.mapErr(err)
+	}
+	t.lastRaft[partition] = raftIndex
+	return off, nil
 }
 
 // Read returns the record at (topic, partition, offset).
@@ -315,6 +364,19 @@ func (b *Broker) LeaveGroup(group, memberID string) error {
 // partition. Fenced: rejected for stale generations or unassigned partitions.
 func (b *Broker) CommitOffset(group, memberID string, generation uint64, partition uint32, offset uint64) error {
 	return b.groups.commit(b.offsets, group, memberID, generation, partition, offset)
+}
+
+// ValidateCommit applies the fencing rules to a commit without writing it,
+// returning the group's topic (cluster mode: validate on the leader, then
+// replicate the commit through Raft).
+func (b *Broker) ValidateCommit(group, memberID string, generation uint64, partition uint32) (string, error) {
+	return b.groups.validate(group, memberID, generation, partition)
+}
+
+// ApplyCommitOffset stores a commit that was validated by the leader and
+// replicated as Raft entry raftIndex. ErrAlreadyApplied on replay.
+func (b *Broker) ApplyCommitOffset(group, topic string, partition uint32, offset, raftIndex uint64) error {
+	return b.offsets.commit(group, topic, partition, offset, raftIndex)
 }
 
 // FetchOffsets returns the group's committed offsets for topic, by partition.

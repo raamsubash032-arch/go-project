@@ -1,4 +1,5 @@
-// Package server exposes a broker.Broker over gRPC (see api/v1/broker.proto).
+// Package server exposes a Backend (a standalone broker or a cluster node)
+// over gRPC (see api/v1/broker.proto).
 package server
 
 import (
@@ -9,6 +10,7 @@ import (
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 
 	mqv1 "github.com/raamsubash032-arch/go-project/api/v1"
@@ -19,16 +21,16 @@ import (
 // Server implements mqv1.BrokerServer.
 type Server struct {
 	mqv1.UnimplementedBrokerServer // forward compatibility: new RPCs return Unimplemented
-	b                              *broker.Broker
+	b                              Backend
 }
 
 var _ mqv1.BrokerServer = (*Server)(nil) // compile-time interface check
 
 // New returns a Server backed by b.
-func New(b *broker.Broker) *Server { return &Server{b: b} }
+func New(b Backend) *Server { return &Server{b: b} }
 
 // NewGRPCServer builds a *grpc.Server with the broker service registered.
-func NewGRPCServer(b *broker.Broker, opts ...grpc.ServerOption) *grpc.Server {
+func NewGRPCServer(b Backend, opts ...grpc.ServerOption) *grpc.Server {
 	gs := grpc.NewServer(opts...)
 	mqv1.RegisterBrokerServer(gs, New(b))
 	return gs
@@ -36,12 +38,12 @@ func NewGRPCServer(b *broker.Broker, opts ...grpc.ServerOption) *grpc.Server {
 
 // --- topics ---
 
-func (s *Server) CreateTopic(_ context.Context, req *mqv1.CreateTopicRequest) (*mqv1.CreateTopicResponse, error) {
-	t, err := s.b.CreateTopic(req.GetName(), req.GetPartitions())
+func (s *Server) CreateTopic(ctx context.Context, req *mqv1.CreateTopicRequest) (*mqv1.CreateTopicResponse, error) {
+	info, err := s.b.CreateTopic(ctx, req.GetName(), req.GetPartitions())
 	if err != nil {
-		return nil, toStatus(err)
+		return nil, toStatus(ctx, err)
 	}
-	return &mqv1.CreateTopicResponse{Topic: topicInfo(t.Info())}, nil
+	return &mqv1.CreateTopicResponse{Topic: topicInfo(info)}, nil
 }
 
 func (s *Server) ListTopics(context.Context, *mqv1.ListTopicsRequest) (*mqv1.ListTopicsResponse, error) {
@@ -67,10 +69,10 @@ func topicInfo(info broker.TopicInfo) *mqv1.TopicInfo {
 
 // --- produce ---
 
-func (s *Server) Produce(_ context.Context, req *mqv1.ProduceRequest) (*mqv1.ProduceResponse, error) {
-	p, off, err := s.b.Produce(req.GetTopic(), req.GetKey(), req.GetValue())
+func (s *Server) Produce(ctx context.Context, req *mqv1.ProduceRequest) (*mqv1.ProduceResponse, error) {
+	p, off, err := s.b.Produce(ctx, req.GetTopic(), req.GetKey(), req.GetValue())
 	if err != nil {
-		return nil, toStatus(err)
+		return nil, toStatus(ctx, err)
 	}
 	return &mqv1.ProduceResponse{Partition: p, Offset: off}, nil
 }
@@ -84,9 +86,9 @@ func (s *Server) ProduceStream(stream grpc.BidiStreamingServer[mqv1.ProduceReque
 		if err != nil {
 			return err
 		}
-		p, off, err := s.b.Produce(req.GetTopic(), req.GetKey(), req.GetValue())
+		p, off, err := s.b.Produce(stream.Context(), req.GetTopic(), req.GetKey(), req.GetValue())
 		if err != nil {
-			return toStatus(err)
+			return toStatus(stream.Context(), err)
 		}
 		if err := stream.Send(&mqv1.ProduceResponse{Partition: p, Offset: off}); err != nil {
 			return err
@@ -96,10 +98,10 @@ func (s *Server) ProduceStream(stream grpc.BidiStreamingServer[mqv1.ProduceReque
 
 // --- consume ---
 
-func (s *Server) Consume(_ context.Context, req *mqv1.ConsumeRequest) (*mqv1.ConsumeResponse, error) {
+func (s *Server) Consume(ctx context.Context, req *mqv1.ConsumeRequest) (*mqv1.ConsumeResponse, error) {
 	r, err := s.b.Read(req.GetTopic(), req.GetPartition(), req.GetOffset())
 	if err != nil {
-		return nil, toStatus(err)
+		return nil, toStatus(ctx, err)
 	}
 	return &mqv1.ConsumeResponse{Record: record(req.GetTopic(), req.GetPartition(), req.GetOffset(), r)}, nil
 }
@@ -112,11 +114,11 @@ func (s *Server) ConsumeStream(req *mqv1.ConsumeRequest, stream grpc.ServerStrea
 	topic, part := req.GetTopic(), req.GetPartition()
 	for off := req.GetOffset(); ; off++ {
 		if err := s.b.WaitFor(ctx, topic, part, off); err != nil {
-			return toStatus(err)
+			return toStatus(ctx, err)
 		}
 		r, err := s.b.Read(topic, part, off)
 		if err != nil {
-			return toStatus(err)
+			return toStatus(ctx, err)
 		}
 		if err := stream.Send(&mqv1.ConsumeResponse{Record: record(topic, part, off, r)}); err != nil {
 			return err // client went away
@@ -137,39 +139,43 @@ func record(topic string, partition uint32, offset uint64, r broker.Record) *mqv
 
 // --- consumer groups ---
 
-func (s *Server) JoinGroup(_ context.Context, req *mqv1.JoinGroupRequest) (*mqv1.GroupAssignment, error) {
-	a, err := s.b.JoinGroup(req.GetGroup(), req.GetTopic(), req.GetMemberId())
+func (s *Server) JoinGroup(ctx context.Context, req *mqv1.JoinGroupRequest) (*mqv1.GroupAssignment, error) {
+	a, err := s.b.JoinGroup(ctx, req.GetGroup(), req.GetTopic(), req.GetMemberId())
 	if err != nil {
-		return nil, toStatus(err)
+		return nil, toStatus(ctx, err)
 	}
 	return s.assignment(a), nil
 }
 
-func (s *Server) Heartbeat(_ context.Context, req *mqv1.HeartbeatRequest) (*mqv1.GroupAssignment, error) {
-	a, err := s.b.Heartbeat(req.GetGroup(), req.GetMemberId())
+func (s *Server) Heartbeat(ctx context.Context, req *mqv1.HeartbeatRequest) (*mqv1.GroupAssignment, error) {
+	a, err := s.b.Heartbeat(ctx, req.GetGroup(), req.GetMemberId())
 	if err != nil {
-		return nil, toStatus(err)
+		return nil, toStatus(ctx, err)
 	}
 	return s.assignment(a), nil
 }
 
-func (s *Server) LeaveGroup(_ context.Context, req *mqv1.LeaveGroupRequest) (*mqv1.LeaveGroupResponse, error) {
-	if err := s.b.LeaveGroup(req.GetGroup(), req.GetMemberId()); err != nil {
-		return nil, toStatus(err)
+func (s *Server) LeaveGroup(ctx context.Context, req *mqv1.LeaveGroupRequest) (*mqv1.LeaveGroupResponse, error) {
+	if err := s.b.LeaveGroup(ctx, req.GetGroup(), req.GetMemberId()); err != nil {
+		return nil, toStatus(ctx, err)
 	}
 	return &mqv1.LeaveGroupResponse{}, nil
 }
 
-func (s *Server) CommitOffset(_ context.Context, req *mqv1.CommitOffsetRequest) (*mqv1.CommitOffsetResponse, error) {
-	err := s.b.CommitOffset(req.GetGroup(), req.GetMemberId(), req.GetGeneration(), req.GetPartition(), req.GetOffset())
+func (s *Server) CommitOffset(ctx context.Context, req *mqv1.CommitOffsetRequest) (*mqv1.CommitOffsetResponse, error) {
+	err := s.b.CommitOffset(ctx, req.GetGroup(), req.GetMemberId(), req.GetGeneration(), req.GetPartition(), req.GetOffset())
 	if err != nil {
-		return nil, toStatus(err)
+		return nil, toStatus(ctx, err)
 	}
 	return &mqv1.CommitOffsetResponse{}, nil
 }
 
-func (s *Server) FetchOffsets(_ context.Context, req *mqv1.FetchOffsetsRequest) (*mqv1.FetchOffsetsResponse, error) {
-	return &mqv1.FetchOffsetsResponse{Offsets: s.b.FetchOffsets(req.GetGroup(), req.GetTopic())}, nil
+func (s *Server) FetchOffsets(ctx context.Context, req *mqv1.FetchOffsetsRequest) (*mqv1.FetchOffsetsResponse, error) {
+	offs, err := s.b.FetchOffsets(ctx, req.GetGroup(), req.GetTopic())
+	if err != nil {
+		return nil, toStatus(ctx, err)
+	}
+	return &mqv1.FetchOffsetsResponse{Offsets: offs}, nil
 }
 
 func (s *Server) assignment(a broker.Assignment) *mqv1.GroupAssignment {
@@ -183,12 +189,26 @@ func (s *Server) assignment(a broker.Assignment) *mqv1.GroupAssignment {
 }
 
 // toStatus maps broker/storage errors to gRPC status codes, so clients branch
-// on codes rather than error strings.
-func toStatus(err error) error {
+// on codes rather than error strings. A "not the leader" error becomes
+// Unavailable, with the leader's address (if known) in the mq-leader-addr
+// trailer so the client can retry there directly.
+func toStatus(ctx context.Context, err error) error {
+	if err == nil {
+		return nil
+	}
+	if _, ok := status.FromError(err); ok {
+		return err // already a status (e.g. from a cancelled stream)
+	}
+	var redirect LeaderRedirect
+	if errors.As(err, &redirect) {
+		if addr := redirect.LeaderAddr(); addr != "" {
+			// SetTrailer works for unary and streaming handlers alike.
+			_ = grpc.SetTrailer(ctx, metadata.Pairs(LeaderAddrKey, addr))
+		}
+		return status.Error(codes.Unavailable, err.Error())
+	}
 	code := codes.Internal
 	switch {
-	case err == nil:
-		return nil
 	case errors.Is(err, mqlog.ErrOffsetOutOfRange):
 		code = codes.OutOfRange // not written yet, or deleted by retention
 	case errors.Is(err, mqlog.ErrCorruptRecord), errors.Is(err, broker.ErrBadRecord):
@@ -202,7 +222,7 @@ func toStatus(err error) error {
 		code = codes.NotFound
 	case errors.Is(err, broker.ErrStaleGeneration), errors.Is(err, broker.ErrNotAssigned):
 		code = codes.FailedPrecondition // a rebalance happened: refresh the assignment
-	case errors.Is(err, broker.ErrClosed), errors.Is(err, mqlog.ErrClosed):
+	case errors.Is(err, broker.ErrClosed), errors.Is(err, mqlog.ErrClosed), errors.Is(err, ErrUnavailable):
 		code = codes.Unavailable
 	case errors.Is(err, context.Canceled):
 		code = codes.Canceled

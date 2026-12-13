@@ -145,18 +145,35 @@ func (c *coordinator) expire() int {
 func (c *coordinator) commit(store *offsetStore, groupName, memberID string, generation uint64, partition uint32, offset uint64) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	g, err := c.memberGroup(groupName, memberID)
+	topic, err := c.validateLocked(groupName, memberID, generation, partition)
 	if err != nil {
 		return err
 	}
+	return store.commit(groupName, topic, partition, offset, 0)
+}
+
+// validate checks a commit (fencing) without writing it, returning the
+// group's topic. Cluster mode validates on the leader, then replicates the
+// write through Raft.
+func (c *coordinator) validate(groupName, memberID string, generation uint64, partition uint32) (string, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.validateLocked(groupName, memberID, generation, partition)
+}
+
+func (c *coordinator) validateLocked(groupName, memberID string, generation uint64, partition uint32) (string, error) {
+	g, err := c.memberGroup(groupName, memberID)
+	if err != nil {
+		return "", err
+	}
 	if generation != g.generation {
-		return errorf(ErrStaleGeneration, "commit for generation %d, group %q is at %d",
+		return "", errorf(ErrStaleGeneration, "commit for generation %d, group %q is at %d",
 			generation, groupName, g.generation)
 	}
 	if !slices.Contains(g.assignment[memberID], partition) {
-		return errorf(ErrNotAssigned, "partition %d is not assigned to member %s", partition, memberID)
+		return "", errorf(ErrNotAssigned, "partition %d is not assigned to member %s", partition, memberID)
 	}
-	return store.commit(groupName, g.topic, partition, offset)
+	return g.topic, nil
 }
 
 func (c *coordinator) memberGroup(groupName, memberID string) (*group, error) {

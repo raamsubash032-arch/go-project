@@ -4,6 +4,12 @@
 //	mq topics  create orders --partitions 3
 //	mq produce --topic orders --key user-1 hello world
 //	mq consume --topic orders --group billing
+//
+// A 3-broker cluster (Raft-replicated):
+//
+//	mq serve --id n1 --addr :9101 --dir ./data/n1 --peers n1=localhost:9101,n2=localhost:9102,n3=localhost:9103
+//	(same for n2, n3)
+//	mq produce --addr localhost:9101,localhost:9102,localhost:9103 --topic orders hello
 package main
 
 import (
@@ -20,12 +26,14 @@ import (
 	"text/tabwriter"
 	"time"
 
+	"google.golang.org/grpc"
 	"google.golang.org/grpc/health"
 	healthpb "google.golang.org/grpc/health/grpc_health_v1"
 	"google.golang.org/grpc/reflection"
 
 	"github.com/raamsubash032-arch/go-project/client"
 	"github.com/raamsubash032-arch/go-project/internal/broker"
+	"github.com/raamsubash032-arch/go-project/internal/cluster"
 	mqlog "github.com/raamsubash032-arch/go-project/internal/log"
 	"github.com/raamsubash032-arch/go-project/internal/server"
 )
@@ -34,13 +42,15 @@ const usage = `mq: a distributed commit log
 
 Usage:
   mq serve   [--addr :9092] [--dir ./data] [--partitions 3] [--sync-every 0] ...
+  mq serve   --id n1 --peers n1=host1:9092,n2=host2:9092,n3=host3:9092 ...   (cluster mode)
   mq topics  list
   mq topics  create NAME [--partitions 3]
   mq produce --topic T [--key K] [message ...]   (no messages: read lines from stdin)
   mq consume --topic T --group G                 (share partitions with other members)
   mq consume --topic T [--partition 0] [--from 0] [--follow]
 
-Every client command takes --addr (default localhost:9092).
+Every client command takes --addr (default localhost:9092): one broker,
+or a comma-separated list of a cluster's brokers.
 Run "mq <command> -h" for all flags.
 `
 
@@ -87,6 +97,9 @@ func serve(ctx context.Context, args []string) error {
 	retAge := fs.Duration("retention-age", 0, "delete segments older than this, e.g. 168h (0 = forever)")
 	retCheck := fs.Duration("retention-check", time.Minute, "how often to apply retention")
 	session := fs.Duration("session-timeout", 10*time.Second, "remove group members silent for this long")
+	id := fs.String("id", "", "cluster mode: this broker's ID (a key of --peers)")
+	peers := fs.String("peers", "", "cluster mode: every broker as id=host:port, comma-separated, this one included")
+	election := fs.Duration("election-timeout", 300*time.Millisecond, "cluster mode: minimum Raft election timeout")
 	fs.Parse(args)
 
 	cfg := broker.Config{
@@ -101,17 +114,42 @@ func serve(ctx context.Context, args []string) error {
 	cfg.Log.Retention.MaxAge = *retAge
 	cfg.Log.SyncEvery = *syncEvery
 
-	b, err := broker.Open(cfg)
-	if err != nil {
-		return err
-	}
-	defer b.Close()
-
 	lis, err := net.Listen("tcp", *addr)
 	if err != nil {
 		return err
 	}
-	gs := server.NewGRPCServer(b)
+
+	var (
+		backend server.Backend
+		gs      *grpc.Server
+		closer  func() error
+		mode    = "standalone"
+	)
+	if *peers == "" {
+		b, err := broker.Open(cfg)
+		if err != nil {
+			return err
+		}
+		backend, closer = server.Standalone(b), b.Close
+		gs = server.NewGRPCServer(backend)
+	} else {
+		peerMap, err := parsePeers(*peers)
+		if err != nil {
+			return err
+		}
+		n, err := cluster.Open(cluster.Config{
+			ID: *id, Peers: peerMap, Dir: *dir, Broker: cfg,
+			ElectionTimeoutMin: *election,
+		})
+		if err != nil {
+			return err
+		}
+		backend, closer = n, n.Close
+		gs = server.NewGRPCServer(backend, cluster.ServerOptions()...)
+		n.Register(gs)
+		mode = fmt.Sprintf("cluster node %s of %d", *id, len(peerMap))
+	}
+	defer closer()
 
 	// Standard gRPC health checks (used by Kubernetes probes in week 10) and
 	// reflection (lets tools like grpcurl discover the API).
@@ -121,7 +159,7 @@ func serve(ctx context.Context, args []string) error {
 
 	errc := make(chan error, 1)
 	go func() { errc <- gs.Serve(lis) }()
-	fmt.Fprintf(os.Stderr, "mq: serving on %s, data in %s, %d topic(s)\n", lis.Addr(), *dir, len(b.Topics()))
+	fmt.Fprintf(os.Stderr, "mq: %s serving on %s, data in %s, %d topic(s)\n", mode, lis.Addr(), *dir, len(backend.Topics()))
 
 	select {
 	case err := <-errc:
@@ -140,11 +178,24 @@ func serve(ctx context.Context, args []string) error {
 	case <-time.After(5 * time.Second):
 		gs.Stop()
 	}
-	return b.Close() // flushes buffered writes
+	return closer() // flushes buffered writes
+}
+
+// parsePeers parses "n1=host:port,n2=host:port".
+func parsePeers(s string) (map[string]string, error) {
+	out := make(map[string]string)
+	for kv := range strings.SplitSeq(s, ",") {
+		id, addr, ok := strings.Cut(strings.TrimSpace(kv), "=")
+		if !ok || id == "" || addr == "" {
+			return nil, fmt.Errorf("bad --peers entry %q: want id=host:port", kv)
+		}
+		out[id] = addr
+	}
+	return out, nil
 }
 
 func dial(fs *flag.FlagSet) *string {
-	return fs.String("addr", "localhost:9092", "broker address")
+	return fs.String("addr", "localhost:9092", "broker address, or a comma-separated list of a cluster's brokers")
 }
 
 func topics(ctx context.Context, args []string) error {

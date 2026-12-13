@@ -2,6 +2,7 @@ package broker
 
 import (
 	"bytes"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"os"
@@ -35,7 +36,7 @@ func TestRecordCodec(t *testing.T) {
 		{[]byte("k"), nil},
 		{bytes.Repeat([]byte("k"), 300), bytes.Repeat([]byte("v"), 1000)}, // multi-byte varint
 	} {
-		r, err := decodeRecord(encodeRecord(tc.key, tc.value, ts))
+		r, err := decodeRecord(encodeRecord(tc.key, tc.value, ts, 0))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -228,5 +229,64 @@ func TestOffsetsSurviveRestart(t *testing.T) {
 	}
 	if other := b.FetchOffsets("other-group", "orders"); len(other) != 0 {
 		t.Fatalf("unrelated group has offsets: %v", other)
+	}
+}
+
+// Cluster mode: AppendRecord skips Raft entries already applied, including
+// after a restart (the index is recovered from the last stored record).
+func TestAppendRecordIdempotent(t *testing.T) {
+	dir := t.TempDir()
+	b := openTestBroker(t, dir, nil)
+	if _, err := b.CreateTopic("t", 2); err != nil {
+		t.Fatal(err)
+	}
+	ts := time.UnixMilli(1_700_000_000_000)
+	for i, idx := range []uint64{5, 6, 9} {
+		off, err := b.AppendRecord("t", 1, []byte("k"), []byte{byte(i)}, ts, idx)
+		if err != nil || off != uint64(i) {
+			t.Fatalf("append idx %d: off %d, %v", idx, off, err)
+		}
+	}
+	if _, err := b.AppendRecord("t", 1, nil, nil, ts, 9); !errors.Is(err, ErrAlreadyApplied) {
+		t.Fatalf("re-apply: got %v, want ErrAlreadyApplied", err)
+	}
+	if err := b.ApplyCommitOffset("g", "t", 1, 3, 10); err != nil {
+		t.Fatal(err)
+	}
+	b.Close()
+
+	b = openTestBroker(t, dir, nil)
+	defer b.Close()
+	for _, idx := range []uint64{1, 5, 9} {
+		if _, err := b.AppendRecord("t", 1, nil, nil, ts, idx); !errors.Is(err, ErrAlreadyApplied) {
+			t.Fatalf("after reopen, idx %d: got %v, want ErrAlreadyApplied", idx, err)
+		}
+	}
+	if err := b.ApplyCommitOffset("g", "t", 1, 99, 10); !errors.Is(err, ErrAlreadyApplied) {
+		t.Fatalf("commit replay: got %v", err)
+	}
+	if got := b.FetchOffsets("g", "t")[1]; got != 3 {
+		t.Fatalf("committed offset = %d, want 3", got)
+	}
+	// Partition 0 is empty: any index applies there.
+	if off, err := b.AppendRecord("t", 0, nil, []byte("x"), ts, 11); err != nil || off != 0 {
+		t.Fatalf("append to empty partition: %d, %v", off, err)
+	}
+	r, err := b.Read("t", 1, 2)
+	if err != nil || r.RaftIndex != 9 || !r.Timestamp.Equal(ts) || string(r.Key) != "k" {
+		t.Fatalf("read back: %+v, %v", r, err)
+	}
+}
+
+// Records written before format v2 (no Raft index) still decode.
+func TestDecodeRecordV1(t *testing.T) {
+	v1 := []byte{1}
+	v1 = binary.BigEndian.AppendUint64(v1, 1_700_000_000_000)
+	v1 = binary.AppendUvarint(v1, 3)
+	v1 = append(v1, "keyvalue"...)
+	r, err := decodeRecord(v1)
+	if err != nil || string(r.Key) != "key" || string(r.Value) != "value" || r.RaftIndex != 0 ||
+		r.Timestamp.UnixMilli() != 1_700_000_000_000 {
+		t.Fatalf("decode v1: %+v, %v", r, err)
 	}
 }

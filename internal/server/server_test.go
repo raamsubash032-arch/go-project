@@ -34,7 +34,7 @@ func setup(t testing.TB, configure func(*broker.Config)) (*client.Client, *broke
 	if err != nil {
 		t.Fatal(err)
 	}
-	gs := server.NewGRPCServer(b)
+	gs := server.NewGRPCServer(server.Standalone(b))
 	go gs.Serve(lis)
 
 	cl, err := client.New(lis.Addr().String())

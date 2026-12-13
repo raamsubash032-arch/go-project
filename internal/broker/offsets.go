@@ -20,9 +20,10 @@ import (
 // Limitation: the log only grows. Kafka solves this with log compaction
 // (keep only the latest record per key); that's a good later exercise.
 type offsetStore struct {
-	mu      sync.Mutex
-	log     *mqlog.Log
-	offsets map[offsetKey]uint64
+	mu       sync.Mutex
+	log      *mqlog.Log
+	offsets  map[offsetKey]uint64
+	lastRaft uint64 // highest Raft index applied (cluster mode)
 }
 
 type offsetKey struct {
@@ -33,7 +34,8 @@ type offsetKey struct {
 
 type offsetCommit struct {
 	offsetKey
-	Offset uint64 `json:"o"`
+	Offset    uint64 `json:"o"`
+	RaftIndex uint64 `json:"i,omitempty"` // cluster mode only
 }
 
 func openOffsetStore(dir string) (*offsetStore, error) {
@@ -56,15 +58,19 @@ func openOffsetStore(dir string) (*offsetStore, error) {
 			return nil, fmt.Errorf("decode offset commit %d: %w", off, err)
 		}
 		s.offsets[c.offsetKey] = c.Offset
+		s.lastRaft = max(s.lastRaft, c.RaftIndex)
 	}
 	return s, nil
 }
 
-func (s *offsetStore) commit(group, topic string, partition uint32, offset uint64) error {
+func (s *offsetStore) commit(group, topic string, partition uint32, offset, raftIndex uint64) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if raftIndex != 0 && raftIndex <= s.lastRaft {
+		return ErrAlreadyApplied // replay after restart
+	}
 	k := offsetKey{Group: group, Topic: topic, Partition: partition}
-	b, err := json.Marshal(offsetCommit{offsetKey: k, Offset: offset})
+	b, err := json.Marshal(offsetCommit{offsetKey: k, Offset: offset, RaftIndex: raftIndex})
 	if err != nil {
 		return err
 	}
@@ -72,6 +78,7 @@ func (s *offsetStore) commit(group, topic string, partition uint32, offset uint6
 		return err
 	}
 	s.offsets[k] = offset
+	s.lastRaft = max(s.lastRaft, raftIndex)
 	return nil
 }
 

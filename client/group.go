@@ -7,6 +7,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	"google.golang.org/grpc"
+
 	mqv1 "github.com/raamsubash032-arch/go-project/api/v1"
 )
 
@@ -127,7 +129,10 @@ func (g *GroupConsumer) runGeneration(ctx context.Context, a *mqv1.GroupAssignme
 			g.commit(workers, a.GetGeneration(), all)
 
 		case <-heartbeat.C:
-			na, err := g.c.api.Heartbeat(ctx, &mqv1.HeartbeatRequest{Group: g.group, MemberId: g.memberID})
+			req := &mqv1.HeartbeatRequest{Group: g.group, MemberId: g.memberID}
+			na, err := leaderCall(ctx, g.c, func(api mqv1.BrokerClient, o ...grpc.CallOption) (*mqv1.GroupAssignment, error) {
+				return api.Heartbeat(ctx, req, o...)
+			})
 			switch {
 			case errors.Is(fromStatus(err), ErrNotFound):
 				// Our session expired (e.g. this process was paused). We no
@@ -157,7 +162,10 @@ func (g *GroupConsumer) startWorkers(ctx context.Context, partitions []uint32, e
 	if len(partitions) == 0 {
 		return nil, nil // idle member: more members than partitions
 	}
-	committed, err := g.c.api.FetchOffsets(ctx, &mqv1.FetchOffsetsRequest{Group: g.group, Topic: g.topic})
+	freq := &mqv1.FetchOffsetsRequest{Group: g.group, Topic: g.topic}
+	committed, err := leaderCall(ctx, g.c, func(api mqv1.BrokerClient, o ...grpc.CallOption) (*mqv1.FetchOffsetsResponse, error) {
+		return api.FetchOffsets(ctx, freq, o...)
+	})
 	if err != nil {
 		return nil, fromStatus(err)
 	}
@@ -217,9 +225,12 @@ func (g *GroupConsumer) commit(workers []*worker, gen uint64, keep func(uint32) 
 		if next <= w.committed || !keep(w.partition) {
 			continue
 		}
-		_, err := g.c.api.CommitOffset(ctx, &mqv1.CommitOffsetRequest{
+		req := &mqv1.CommitOffsetRequest{
 			Group: g.group, MemberId: g.memberID, Generation: gen,
 			Partition: w.partition, Offset: next,
+		}
+		_, err := leaderCall(ctx, g.c, func(api mqv1.BrokerClient, o ...grpc.CallOption) (*mqv1.CommitOffsetResponse, error) {
+			return api.CommitOffset(ctx, req, o...)
 		})
 		if err == nil {
 			w.committed = next
@@ -227,16 +238,20 @@ func (g *GroupConsumer) commit(workers []*worker, gen uint64, keep func(uint32) 
 	}
 }
 
+// lowestOffsets asks the leader (in a cluster): a follower may not have
+// applied the topic's creation yet, and would wrongly say it doesn't exist.
 func (g *GroupConsumer) lowestOffsets(ctx context.Context) (map[uint32]uint64, error) {
-	topics, err := g.c.ListTopics(ctx)
+	resp, err := leaderCall(ctx, g.c, func(api mqv1.BrokerClient, o ...grpc.CallOption) (*mqv1.ListTopicsResponse, error) {
+		return api.ListTopics(ctx, &mqv1.ListTopicsRequest{}, o...)
+	})
 	if err != nil {
-		return nil, err
+		return nil, fromStatus(err)
 	}
-	for _, t := range topics {
-		if t.Name == g.topic {
-			out := make(map[uint32]uint64, len(t.Partitions))
-			for _, p := range t.Partitions {
-				out[p.Partition] = p.LowestOffset
+	for _, t := range resp.GetTopics() {
+		if t.GetName() == g.topic {
+			out := make(map[uint32]uint64, len(t.GetPartitions()))
+			for _, p := range t.GetPartitions() {
+				out[p.GetPartition()] = p.GetLowestOffset()
 			}
 			return out, nil
 		}
@@ -245,7 +260,10 @@ func (g *GroupConsumer) lowestOffsets(ctx context.Context) (map[uint32]uint64, e
 }
 
 func (g *GroupConsumer) join(ctx context.Context) (*mqv1.GroupAssignment, error) {
-	a, err := g.c.api.JoinGroup(ctx, &mqv1.JoinGroupRequest{Group: g.group, Topic: g.topic, MemberId: g.memberID})
+	req := &mqv1.JoinGroupRequest{Group: g.group, Topic: g.topic, MemberId: g.memberID}
+	a, err := leaderCall(ctx, g.c, func(api mqv1.BrokerClient, o ...grpc.CallOption) (*mqv1.GroupAssignment, error) {
+		return api.JoinGroup(ctx, req, o...)
+	})
 	if err != nil {
 		return nil, fromStatus(err)
 	}
@@ -257,5 +275,8 @@ func (g *GroupConsumer) join(ctx context.Context) (*mqv1.GroupAssignment, error)
 func (g *GroupConsumer) leave() {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
-	g.c.api.LeaveGroup(ctx, &mqv1.LeaveGroupRequest{Group: g.group, MemberId: g.memberID})
+	req := &mqv1.LeaveGroupRequest{Group: g.group, MemberId: g.memberID}
+	leaderCall(ctx, g.c, func(api mqv1.BrokerClient, o ...grpc.CallOption) (*mqv1.LeaveGroupResponse, error) {
+		return api.LeaveGroup(ctx, req, o...)
+	})
 }

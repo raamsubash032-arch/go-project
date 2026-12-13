@@ -6,10 +6,10 @@ build:           ## build the mq binary into bin/
 run: build       ## start a local server on :9092 (data in ./data)
 	./bin/mq serve --addr :9092 --dir ./data
 
-proto:           ## regenerate Go code from api/v1/broker.proto (needs protoc + plugins)
+proto:           ## regenerate Go code from the .proto files (needs protoc + plugins)
 	protoc --go_out=. --go_opt=paths=source_relative \
 	       --go-grpc_out=. --go-grpc_opt=paths=source_relative \
-	       api/v1/broker.proto
+	       api/v1/broker.proto internal/cluster/raftpb/raft.proto
 
 test:            ## run unit tests
 	go test ./...
@@ -24,6 +24,14 @@ stress:          ## run the Raft suite 160 times across 8 parallel processes (~1
 	done; wait
 	@if grep -l -E "FAIL|VIOLATED" bin/stress-*.log; then echo "stress: FAILURES (see logs above)"; exit 1; \
 	else echo "stress: 8 x 20 runs passed"; fi
+
+stress-cluster:  ## run the cluster suite 80 times (4 x 20, race detector) (~5 min)
+	go test -race -c -o bin/cluster.test ./internal/cluster/
+	for i in 1 2 3 4; do \
+		./bin/cluster.test -test.count=20 > bin/cstress-$$i.log 2>&1 & \
+	done; wait
+	@if grep -l -E "FAIL|DATA RACE|panic" bin/cstress-*.log; then echo "stress-cluster: FAILURES (see logs above)"; exit 1; \
+	else echo "stress-cluster: 4 x 20 runs passed"; fi
 
 bench:           ## run benchmarks with memory stats
 	go test -run=^$$ -bench=. -benchmem ./...

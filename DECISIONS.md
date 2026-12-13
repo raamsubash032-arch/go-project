@@ -258,3 +258,73 @@ state. Tests watch for these, plus the two global safety checkers.
 ### Performance: ~390k commits/s in memory, ~157/s with fsync
 Every proposal currently waits for its own fsync on the leader, and followers
 fsync per batch. Batching proposals (group commit) is the week 7 fix.
+
+## Week 7a
+
+### One Raft group for the whole broker
+Every write goes through a single Raft log: simple, and it gives a total order
+over all topics, which makes testing easy (every replica must be byte-for-byte
+identical). The cost is that all writes share one leader and one log. Kafka
+(KRaft) and CockroachDB use one Raft group per partition or range, so leaders
+spread across machines; that's the next scaling step, and the `cluster.Node`
+apply logic would carry over unchanged.
+
+### The leader decides, replicas apply
+The partition of a keyless record (round-robin) and the record timestamp
+differ between machines, so the leader picks them before proposing and puts
+them in the command. Applying a command is then a pure function of the
+command and the current state: the property state machine replication needs.
+
+### The Raft log is the WAL; partition logs don't fsync
+A produce is acknowledged once a majority has fsynced the Raft entry. Partition
+logs are rebuilt from the Raft log if they lose a tail (Raft replays from index
+1 on every start), so fsyncing them too would pay for durability twice.
+
+### Idempotent replay via a Raft index in every record
+Record format v2 stores the Raft index that wrote each record (v1 records
+still decode). On open, each partition reads its last record to learn the
+highest index applied; replayed entries at or below it are skipped. Offset
+commits store the index too. The alternative, persisting an "applied index"
+file, needs its own fsync and can disagree with the data after a crash; storing
+the index *inside* the data can't.
+
+### Followers redirect; the client follows
+A write on a follower returns `Unavailable` with the leader's address in the
+`mq-leader-addr` gRPC trailer, rather than forwarding the request (one less hop
+to reason about during failures, and the client learns the leader). The client
+retries for up to 10 s with backoff, which spans an election (< 1 s here).
+Retrying makes produce at-least-once: the leader may commit and crash before
+replying. The fix is an idempotent producer (week 7b).
+
+### Waiting for commit without races
+`Propose` and registering the waiter for the returned index happen under one
+mutex, which the apply loop also takes before notifying, so an entry can't be
+applied in between. Comparing the term of the applied entry with the proposed
+term detects an entry overwritten by a new leader (`ErrLeadershipLost`,
+retryable); new leaders' no-op entries aren't delivered, so a waiter whose
+index is skipped over is also failed.
+
+### Newly elected leaders may lag their own commit index
+A new leader can have committed entries it hasn't applied yet (e.g. a
+`CreateTopic`). Before answering "unknown topic", it proposes a barrier
+command and waits for it: once that's applied, everything before it is too.
+
+### Reads come from any broker and may be slightly stale
+Consumers read their local replica. That spreads read load but a follower can
+lag by a few milliseconds (seen in the demo: `NEXT 2` on one broker while the
+others showed 3). Anything that must be current (group metadata, committed
+offsets) is asked of the leader. Linearizable reads (ReadIndex) are possible
+later.
+
+### Consumer groups stay in the leader's memory
+Only offset commits are replicated; membership is soft state that rebuilds
+itself in one heartbeat after a failover. Replicating heartbeats would put a
+Raft write on every heartbeat for no durability benefit.
+
+### Not done yet
+- Group commit: one Raft entry and one fsync per record caps throughput at
+  ~141 msgs/s even with 16 producers (measured). Week 7b.
+- Raft snapshots and log compaction: the Raft log grows forever, and a restart
+  replays it all.
+- Membership changes: the peer list is fixed at startup.
+

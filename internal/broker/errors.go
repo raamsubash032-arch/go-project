@@ -14,6 +14,10 @@ var (
 	ErrUnknownPartition = errors.New("unknown partition")
 	ErrClosed           = errors.New("broker closed")
 
+	// ErrAlreadyApplied: a replayed Raft entry that this broker already
+	// applied before a restart. Expected during replay, not a failure.
+	ErrAlreadyApplied = errors.New("raft entry already applied")
+
 	// Consumer groups.
 	ErrUnknownMember   = errors.New("unknown group member") // expired or never joined: rejoin
 	ErrStaleGeneration = errors.New("stale generation")     // a rebalance happened: refresh assignment
